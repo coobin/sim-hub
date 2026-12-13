@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <title>SIM Hub</title>
+    <link rel="icon" href="/static/icon.svg" />
+    <link rel="stylesheet" href="/static/main.css?v=2" />
+    <script defer src="/static/icons.js"></script>
+    <script defer src="/static/voice.js"></script>
+    <script defer src="/static/app.js?v=2"></script>
+  </head>
+  <body>
+    <aside>
+      <a class="brand" href="#home"
+        ><img src="/static/icon.svg" alt="" />SIM Hub</a
+      >
+      <nav></nav>
+      <div id="account"></div>
+    </aside>
+    <header>
+      <button
+        data-act="menu"
+        class="mobile"
+        aria-label="导航菜单"
+        id="menu"
+      ></button>
+      <h1></h1>
+      <span class="grow"></span><span id="sync" role="status">连接中</span
+      ><button id="refresh" data-act="reload" aria-label="刷新"></button>
+    </header>
+    <main>
+      <div id="sticky">
+        <button id="sound" hidden></button>
+        <div id="live"></div>
+      </div>
+      <div id="page"></div>
+    </main>
+    <dialog><form id="popup"></form></dialog>
+    <output hidden></output>
+  </body>
+</html>

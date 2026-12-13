@@ -1,0 +1,11 @@
+services:
+  simhub:
+    build: .
+    environment:
+      MODE: demo
+    ports:
+      - "127.0.0.1:16288:8080"
+    volumes:
+      - simhub:/opt/simhub/data
+volumes:
+  simhub:

@@ -1,0 +1,23 @@
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    env_file: .env.live
+    environment:
+      MODE: live
+      AUDIO_SOCKET: "1"
+      PORT_CN: /dev/modem-cn
+      PORT_UK: /dev/modem-uk
+      PORT_HK: /dev/modem-hk
+    ports:
+      - "127.0.0.1:16287:8080"
+      - "127.0.0.1:16289:16289"
+    devices:
+      - "/dev/serial/by-id/example-cn:/dev/modem-cn"
+      - "/dev/serial/by-id/example-uk:/dev/modem-uk"
+      - "/dev/serial/by-id/example-hk:/dev/modem-hk"
+    group_add:
+      - "20"
+    volumes:
+      - ./data:/opt/simhub/data
+      - ./pbx-share:/opt/simhub/data/live/bridge
