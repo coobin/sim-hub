@@ -14,6 +14,10 @@ import signal
 import subprocess
 import time
 
+# LuatOS advances by two per dialog, then wraps to 1024 after 65534.
+# The odd-numbered companion port is RTCP. Only map the learned USB peer.
+MODULE_RTP = "1024:65535"
+
 
 def run(*args, check=True):
     return subprocess.run(args, capture_output=True, text=True, check=check, timeout=6)
@@ -69,7 +73,7 @@ def peer_for(config, iface):
     return best
 
 
-def rule(config, iface, add):
+def rule(config, iface, add, peer=None):
     args = ("iptables", "-w", "3", "-t", "nat")
     tag = ("-m", "comment", "--comment", "simhub-usb-" + config.slot)
     incoming = (
@@ -77,60 +81,65 @@ def rule(config, iface, add):
         "-i",
         iface,
         "-s",
-        str(config.peers),
+        peer or str(config.peers),
         "-d",
         config.host,
         "-p",
         "udp",
     )
-    # Asterisk binds media to the SIP transport's address. Map both possible
-    # first-packet directions. The reverse path is handled by conntrack.
-    specs = (
-        (
-            *incoming,
-            "--sport",
-            config.source,
-            "--dport",
-            config.port,
-            *tag,
-            "-j",
-            "DNAT",
-            "--to-destination",
-            config.pbx + ":" + config.port,
-        ),
-        (
-            *incoming,
-            "--sport",
-            config.module_rtp,
-            "--dport",
-            config.rtp,
-            *tag,
-            "-j",
-            "DNAT",
-            "--to-destination",
-            config.pbx,
-        ),
-        (
-            "POSTROUTING",
-            "-o",
-            iface,
-            "-s",
-            config.pbx,
-            "-d",
-            str(config.peers),
-            "-p",
-            "udp",
-            "--sport",
-            config.rtp,
-            "--dport",
-            config.module_rtp,
-            *tag,
-            "-j",
-            "SNAT",
-            "--to-source",
-            config.host,
-        ),
-    )
+    if peer is None:
+        # SIP must work before the first registration can be observed.
+        specs = (
+            (
+                *incoming,
+                "--sport",
+                config.source,
+                "--dport",
+                config.port,
+                *tag,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                config.pbx + ":" + config.port,
+            ),
+        )
+    else:
+        # Asterisk binds media to the SIP transport address. Handle either
+        # side sending first, with conntrack handling the reverse direction.
+        specs = (
+            (
+                *incoming,
+                "--sport",
+                config.module_rtp,
+                "--dport",
+                config.rtp,
+                *tag,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                config.pbx,
+            ),
+            (
+                "POSTROUTING",
+                "-o",
+                iface,
+                "-s",
+                config.pbx,
+                "-d",
+                peer,
+                "-p",
+                "udp",
+                "--sport",
+                config.rtp,
+                "--dport",
+                config.module_rtp,
+                *tag,
+                "-j",
+                "SNAT",
+                "--to-source",
+                config.host,
+            ),
+        )
     for spec in specs:
         exists = run(*args, "-C", *spec, check=False).returncode == 0
         if exists != add:
@@ -172,6 +181,11 @@ def route(config, iface, peer, add):
     print("SIP return route installed on", iface, flush=True)
 
 
+def remove_peer(config, iface, peer):
+    rule(config, iface, False, peer)
+    route(config, iface, peer, False)
+
+
 def serve(config):
     iface = current = None
     ticks = 0
@@ -182,7 +196,7 @@ def serve(config):
                 if dev != iface:
                     if iface:
                         if current:
-                            route(config, iface, current, False)
+                            remove_peer(config, iface, current)
                         rule(config, iface, False)
                     iface, current, ticks = dev, None, 0
                 if iface:
@@ -192,8 +206,9 @@ def serve(config):
                     if peer and (peer != current or ticks % 15 == 0):
                         route(config, iface, peer, True)
                         if current and peer != current:
-                            route(config, iface, current, False)
+                            remove_peer(config, iface, current)
                         current = peer
+                        rule(config, iface, True, current)
                 ticks += 1
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 print("USB SIP retry:", str(e), flush=True)
@@ -203,7 +218,7 @@ def serve(config):
     finally:
         if iface:
             if current:
-                route(config, iface, current, False)
+                remove_peer(config, iface, current)
             rule(config, iface, False)
 
 
@@ -220,7 +235,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--source", type=int, default=5062)
     parser.add_argument("--rtp", default="18000:18019")
-    parser.add_argument("--module-rtp", default="40000:40001")
+    parser.add_argument("--module-rtp", default=MODULE_RTP)
     cfg = parser.parse_args()
     for r in (cfg.rtp, cfg.module_rtp):
         if not re.fullmatch(r"[0-9]+:[0-9]+", r):

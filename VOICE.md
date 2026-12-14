@@ -34,6 +34,22 @@ python3 tools/phone_status.py example-phone ./pbx-share --container example-pbx 
 
 网页分支先检查 pickup-RID 再决定是否自动接听。仅在同时存在 ring-RID 和 auto-delay 时允许自动接听，延迟秒数取自 auto-delay，每声按五秒计算。手动接听优先。自动接听后可保持线路并录音，直至对端或网页挂断。关闭自动接听时不创建 auto-delay。接入前可用隔离的 Local 通道把 TARGETS 输出到测试变量，分别验证无规则、有规则未匹配、匹配三种情况。
 
+## Linphone 拒接来电
+
+当网页与 Linphone 同时振铃时，可引入 [拒接处理器](pbx/incoming.conf)。在共享目录预建 `linphone-declined` 文件，初始内容为 32 个 ASCII 零，权限与 `phone-ended` 相同。将示例保存为 Asterisk 配置目录下的 `hub-incoming.conf`，在 `extensions.conf` 包含它。
+
+```ini
+#include hub-incoming.conf
+
+; 在模组来电通道创建并行分支前执行。RID 必须与模组上报的 web_pickup_key 一致。
+ same => n,Set(__HUB_RING_ID=${RID})
+
+; 仅在单独拨打 Linphone 的 Local 通道上、Dial 之前执行。
+ same => n,Set(CHANNEL(hangup_handler_push)=hub-linphone-end,s,1(${HUB_RING_ID}))
+```
+
+处理器只接受该分支返回的 SIP 603。忙线、无应答、鉴权失败或手机掉线时，网页仍可接听。控制台在 10 秒内核对关联键，仅对仍在响铃、未被屏蔽且网页尚未接听的 CN 来电下发带通话 ID 的挂断指令。重试前会重新检查通话状态。此功能需要模组的管理通道在线。
+
 ## 手机 SIP 外呼
 
 要通过 SIM 拨号，软电话需要将呼叫送到受信任的自建 PBX 账号。接收入站转接的外部账号没有外呼权限。不要按公网 SIP 的 From 字段开放中继。
@@ -69,5 +85,7 @@ CN 配套脚本 1.4.1 将 SIP 和 RTP 绑定到同一块网卡。管理通道负
 在 Linux 主机上为专用 USB 物理口建立固定地址的 NetworkManager 配置，禁用默认路由和 DHCP。主机与模组的 USB 端地址需与所用脚本一致。Asterisk 监听本机已有的 UDP 地址，配置相应的本地网段、对称 RTP 和禁止直连媒体。手机端账号保持原配置。
 
 使用独立的主机服务运行 `tools/sip_usb.py`，按 `--help` 指定 USB 插槽、主机 USB 地址、PBX 地址、允许的模组私网地址范围和端口。服务使用 Linux 路由、iptables 和连接跟踪，需要主机网络管理权限。不要给网页容器增加这些权限。服务只为 USB 邻居中发起指定 SIP 流的模组设置单地址返回路由，并对 SIP 和双向 RTP/RTCP 映射地址。端口范围应匹配 PBX 和模组的实际配置。仅验证 SIP 注册无法证明音频正常，需要检查两个方向的 RTP 与 PBX 音频输入。
+
+配套模组的首个 RTP 端口为 `40000`，后续每通递增 2，到 `65534` 后从 `1024` 重新开始。相邻的奇数端口用于 RTCP。更新主机脚本时请移除旧的 `--module-rtp 40000:40001` 限制。默认的 `1024:65535` 只匹配专用 USB 接口上已识别的单个模组地址，PBX 一侧仍限于 `--rtp` 指定的端口范围。无需在路由器上开放模组端口。验证时连续测试至少两次，确认换端口后仍有双向音频。
 
 `mobile.dataTraffic()` 的开机计数在实测中也随 USB 本地回环增长。请勿据此推算运营商月度计费量。

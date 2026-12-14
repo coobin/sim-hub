@@ -96,6 +96,54 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
             self.h.stop_handset(5)
             self.assertEqual(send.call_count, 3)
 
+    def test_linphone_decline_hangs_up_only_matching_ringing_call(self):
+        c = self.c
+        key = "bd" * 16
+        path = self.h.bridge / "linphone-declined"
+        c.event(dict(type="incoming_call", call_id="first"))
+        path.write_text(key)
+        with patch.object(c, "send") as send:
+            self.h.stop_handset(0)
+            send.assert_not_called()
+            c.event(dict(type="web_pickup_key", call_id="first", recording_id=key))
+            os.utime(path, (1, 1))
+            self.h.stop_handset(1)
+            send.assert_not_called()
+            path.write_text(key)
+            for t in (2, 2.2, 2.8, 3.6, 4.5):
+                self.h.stop_handset(t)
+            self.assertEqual(send.call_count, 3)
+            send.assert_called_with("hangup_call", call_id="first")
+            c.event(dict(type="call_disconnected", call_id="first"))
+            c.event(dict(type="incoming_call", call_id="second"))
+            c.event(
+                dict(type="web_pickup_key", call_id="second", recording_id="c" * 32)
+            )
+            self.h.stop_handset(5)
+            self.assertEqual(send.call_count, 3)
+
+    def test_decline_skips_blocked_web_and_answered_calls(self):
+        key = "a" * 32
+        path = self.h.bridge / "linphone-declined"
+        pickup = self.h.bridge / ("pickup-" + key)
+        c = self.c
+        c.start("ref", "10000", "in", "来电")
+        c.event(dict(type="web_pickup_key", call_id="ref", recording_id=key))
+        path.write_text(key)
+        with patch.object(c, "send") as send:
+            c.call["quiet"] = True
+            self.h.stop_handset(0)
+            c.call["quiet"] = False
+            pickup.write_text("web")
+            self.h.stop_handset(1)
+            send.assert_not_called()
+            pickup.unlink()
+            self.h.stop_handset(2)
+            send.assert_called_once_with("hangup_call", call_id="ref")
+            c.event(dict(type="call_connected", call_id="ref"))
+            self.h.stop_handset(3)
+            self.assertEqual(send.call_count, 1)
+
     async def test_port(self):
         master, slave = pty.openpty()
         os.set_blocking(master, False)

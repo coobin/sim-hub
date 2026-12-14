@@ -1,7 +1,7 @@
 import ipaddress
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch, mock_open
+from unittest.mock import call, patch, mock_open
 
 from tools import sip_usb
 
@@ -16,7 +16,7 @@ class UsbRoutes(unittest.TestCase):
             port="16280",
             peers=ipaddress.IPv4Network("10.0.0.0/8"),
             rtp="18000:18019",
-            module_rtp="40000:40001",
+            module_rtp=sip_usb.MODULE_RTP,
         )
 
     def test_only_usb_neighbor_and_configured_sip_port(self):
@@ -51,15 +51,52 @@ class UsbRoutes(unittest.TestCase):
                 sip_usb.route(self.cfg, "testusb", "10.1.0.6", True)
             self.assertEqual(run.call_count, 1)
 
-    def test_sip_and_both_directions_of_rtp(self):
+    def test_before_learning_peer_only_sip_is_mapped(self):
         with patch.object(sip_usb, "run") as run:
             run.return_value.returncode = 1
             sip_usb.rule(self.cfg, "testusb", True)
             rules = [" ".join(c.args) for c in run.call_args_list if "-I" in c.args]
-            self.assertEqual(len(rules), 3)
+            self.assertEqual(len(rules), 1)
             self.assertTrue(all("testusb" in r and "-p udp" in r for r in rules))
             self.assertIn("--dport 16280", rules[0])
-            self.assertIn("--sport 40000:40001 --dport 18000:18019", rules[1])
-            self.assertIn("DNAT --to-destination 10.1.0.3", rules[1])
-            self.assertIn("--sport 18000:18019 --dport 40000:40001", rules[2])
-            self.assertIn("SNAT --to-source 10.254.10.2", rules[2])
+
+    def test_rotating_rtp_ports_are_scoped_to_the_learned_peer(self):
+        first, last = map(int, self.cfg.module_rtp.split(":"))
+        for base in (40000, 40002, 40004, 65534, 1024):
+            self.assertTrue(first <= base < base + 1 <= last, base)
+        with patch.object(sip_usb, "run") as run:
+            run.return_value.returncode = 1
+            sip_usb.rule(self.cfg, "testusb", True, "10.94.22.5")
+            rules = [" ".join(c.args) for c in run.call_args_list if "-I" in c.args]
+            self.assertEqual(len(rules), 2)
+            self.assertIn("-i testusb -s 10.94.22.5 -d 10.254.10.2", rules[0])
+            self.assertIn("--sport 1024:65535 --dport 18000:18019", rules[0])
+            self.assertIn("DNAT --to-destination 10.1.0.3", rules[0])
+            self.assertIn("-o testusb -s 10.1.0.3 -d 10.94.22.5", rules[1])
+            self.assertIn("--sport 18000:18019 --dport 1024:65535", rules[1])
+            self.assertIn("SNAT --to-source 10.254.10.2", rules[1])
+
+    def test_peer_change_and_stop_remove_previous_media_rules(self):
+        a, b = "10.94.22.5", "10.94.22.6"
+        args = (self.cfg, "testusb")
+        with (
+            patch.object(sip_usb, "usb_net", return_value="testusb"),
+            patch.object(sip_usb, "peer_for", side_effect=[a, b, SystemExit]),
+            patch.object(sip_usb.time, "sleep"),
+            patch.object(sip_usb, "route") as route,
+            patch.object(sip_usb, "rule") as rule,
+            self.assertRaises(SystemExit),
+        ):
+            sip_usb.serve(self.cfg)
+        self.assertEqual(
+            rule.call_args_list,
+            [
+                call(*args, True),
+                call(*args, True, a),
+                call(*args, False, a),
+                call(*args, True, b),
+                call(*args, False, b),
+                call(*args, False),
+            ],
+        )
+        route.assert_has_calls([call(*args, a, False), call(*args, b, False)])

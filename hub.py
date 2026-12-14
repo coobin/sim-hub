@@ -420,16 +420,40 @@ class Hub:
                     self.save("sent", True)
             await asyncio.sleep(5)
 
+    def linphone_declined(self, call):
+        # A parallel browser or another handset may have answered in the
+        # meantime. Check again before every attempt, including retries.
+        key = call.get("pickup")
+        if (
+            call["state"] != "来电"
+            or call.get("answered")
+            or call["quiet"]
+            or not key
+            or (self.bridge / ("pickup-" + key)).exists()
+        ):
+            return False
+        path = self.bridge / "linphone-declined"
+        changed = path.stat().st_mtime
+        return (
+            changed >= call["started"]
+            and 0 <= time.time() - changed < 10
+            and path.read_text().strip() == key
+        )
+
     def stop_handset(self, now):
         card = self.cards["CN"]
         call = card.call
-        if not call or call["origin"] != "sip":
+        if not call or call["origin"] not in ("sip", "in"):
             return
         tries = call.get("hangup_attempts", 0)
         if tries >= 3 or now < call.get("hangup_after", 0):
             return
         try:
-            if not tries:
+            if call["origin"] == "in":
+                if not self.linphone_declined(call):
+                    return
+                call.pop("auto_at", None)
+            elif not tries:
                 token = (self.bridge / "phone-ended").read_text().strip()
                 if not token or token != call["id"]:
                     return
@@ -444,6 +468,7 @@ class Hub:
 
     async def guard(self):
         while True:
+            self.stop_handset(time.monotonic())
             # With filters enabled, a standalone modem must defer auto pickup
             # to this process so a silent call can always be answered manually.
             for c in self.cards.values():
@@ -460,7 +485,6 @@ class Hub:
                         c.operate("answer", token=call["id"])
                     except (OSError, RuntimeError):
                         log.warning("%s 自动接听失败", c.name)
-            self.stop_handset(time.monotonic())
             await asyncio.sleep(0.2)
 
 
