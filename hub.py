@@ -119,6 +119,7 @@ class Hub:
         self.bridge = self.root / "bridge"
         self.bridge.mkdir(exist_ok=True)
         self.modem_down = None
+        self.usb_modem_down = None
         self.modem_notified = False
         self.offline = None
         self.retry = 0
@@ -295,12 +296,32 @@ class Hub:
     def check_modem(self, now):
         c = self.cards["CN"]
         if self.demo or not os.getenv("SIP_CN") or not c.settings["calls"] or c.asleep:
-            self.modem_down = None
+            self.modem_down = self.usb_modem_down = None
             return
         self.pbx_modem = self.contact("modem-status")
         fresh = c.fresh(now, 24) and c.verified
         local_down = fresh and c.info.get("sip_registered") is False
         server_down = self.pbx_modem == "offline"
+        usb_only = c.info.get("sip_path") == "usb"
+        missing_adapter = usb_only and c.info.get("sip_usb_ip") is False
+        # A working control port does not imply a working USB network adapter.
+        # Require independent confirmation from the PBX throughout the outage.
+        if (
+            missing_adapter
+            and server_down
+            and local_down
+            and c.info.get("registered")
+            and c.radio_key
+            and c.usb_ready
+            and c.remote is None
+            and c.usb_mode in ("auto", "usb")
+            and c.mode == c.usb_mode
+            and c.sip_path in (None, "usb")
+        ):
+            if self.usb_modem_down is None:
+                self.usb_modem_down = now
+        else:
+            self.usb_modem_down = None
         if not local_down and not server_down:
             self.modem_down = None
             if (
@@ -314,6 +335,7 @@ class Hub:
             self.modem_down = now
         if (
             server_down
+            and not missing_adapter
             and fresh
             and not c.call
             and ((c.remote and c.remote.lite) or (not c.remote and c.usb_ready))
@@ -323,20 +345,28 @@ class Hub:
             c.next_sip_refresh = now + 120
             try:
                 c.send("refresh_sip")
-            except RuntimeError:
+            except (OSError, RuntimeError):
                 pass
         if now - self.modem_down < 120:
             return
         if not self.modem_notified:
-            log.warning("CN 模组 SIP 持续离线")
+            log.warning(
+                "CN 模组 SIP 持续离线，USB 语音网卡未就绪"
+                if missing_adapter
+                else "CN 模组 SIP 持续离线"
+            )
             if c.settings["modem_alert"] and c.settings["notify"]:
                 self.note(
                     "CN",
                     "模组 SIP 离线",
                     (
-                        "Asterisk 连续检测到 601 不可达"
-                        if server_down
-                        else "模组报告 SIP 未注册"
+                        "模组报告 USB 语音网卡未就绪"
+                        if missing_adapter
+                        else (
+                            "Asterisk 连续检测到 601 不可达"
+                            if server_down
+                            else "模组报告 SIP 未注册"
+                        )
                     )
                     + "，线路已异常两分钟，来电可能无法转接。",
                 )
@@ -345,7 +375,11 @@ class Hub:
             not local_down
             or not c.info.get("registered")
             or self.pbx_modem == "online"
-            or c.info.get("sip_path") == "usb"
+            or (
+                usb_only
+                and (self.usb_modem_down is None or now - self.usb_modem_down < 120)
+            )
+            or (self.voice and self.voice.active)
             or os.getenv("CN_SIP_RECOVERY") != "1"
             or c.call
             or not c.available()
@@ -359,12 +393,18 @@ class Hub:
             (time.time() - 180,),
         ).fetchone():
             return
+        if self.db.execute(
+            "SELECT 1 FROM tasks WHERE card='CN' AND enabled=1 AND due<=? LIMIT 1",
+            (time.time() + 60,),
+        ).fetchone():
+            return
         self.save("modem_reset", time.time())
+        action = "reset_stack" if usb_only else "reboot_mcu"
         try:
-            c.send("reboot_mcu")
-            log.warning("CN 模组 SIP 自动恢复，已请求重启")
+            c.send(action)
+            log.warning("CN 模组 SIP 自动恢复，已请求 %s", action)
         except (OSError, RuntimeError):
-            log.warning("CN 模组重启命令失败")
+            log.warning("CN 模组 SIP 自动恢复命令失败 %s", action)
 
     async def monitor(self):
         while True:

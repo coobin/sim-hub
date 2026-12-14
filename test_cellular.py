@@ -387,3 +387,104 @@ class ManagementTests(unittest.TestCase):
                     self.h.check_modem(now)
         self.assertTrue(self.h.modem_notified)
         self.assertNotIn("reboot_mcu", [x.args[0] for x in c.send.call_args_list])
+
+    def test_usb_adapter_loss_recovers_only_the_network(self):
+        import os
+        from unittest.mock import patch
+
+        c = self.c
+        c.activity = 0
+        c.settings.update(calls=True, notify=False)
+        c.preference = c.usb_mode = "usb"
+        c.usb_last = time.monotonic()
+        c.event(
+            dict(
+                type="status_response",
+                version="1.4.1",
+                link_mode="usb",
+                mobile={"is_registered": True},
+                sip_path="usb",
+                sip_active="off",
+                sip_usb_ip=False,
+                sip_registered=False,
+            )
+        )
+        start = c.last
+        with patch.dict(
+            os.environ, {"SIP_CN": "{}", "CN_SIP_RECOVERY": "1"}
+        ), patch.object(self.h, "contact", return_value="offline"):
+
+            def tick(seconds):
+                c.last = start + seconds
+                self.h.check_modem(c.last)
+
+            tick(0)
+            tick(119)
+            c.port.write.assert_not_called()
+            tick(120)
+            tick(140)
+            c.port.write.assert_called_once()
+            self.assertIn(b'"action":"reset_stack"', c.port.write.call_args.args[0])
+            self.assertEqual(c.mode, "usb")
+            self.assertEqual(c.info["sip_path"], "usb")
+            self.assertTrue(self.h.read("modem_reset"))
+            c.info.update(sip_registered=True, sip_usb_ip=True)
+            self.h.contact.return_value = "online"
+            tick(145)
+            self.assertIsNone(self.h.modem_down)
+            self.assertFalse(self.h.modem_notified)
+
+    def test_usb_recovery_requires_continuous_confirmed_failure_and_idle_line(self):
+        import os
+        from unittest.mock import patch
+
+        c = self.c
+        c.activity = 0
+        c.settings.update(calls=True, notify=False)
+        c.preference = c.usb_mode = "usb"
+        c.info.update(
+            link_mode="usb",
+            registered=True,
+            sip_path="usb",
+            sip_registered=False,
+            sip_active="off",
+            sip_usb_ip=False,
+        )
+        c.send = Mock()
+        start = time.monotonic()
+        c.usb_last = start
+        with patch.dict(
+            os.environ, {"SIP_CN": "{}", "CN_SIP_RECOVERY": "1"}
+        ), patch.object(self.h, "contact", return_value="offline"):
+
+            def tick(seconds):
+                c.last = start + seconds
+                self.h.check_modem(c.last)
+
+            tick(0)
+            self.h.contact.return_value = "unknown"
+            tick(120)
+            self.h.contact.return_value = "offline"
+            tick(130)
+            c.usb_last = 0
+            tick(251)
+            c.usb_last = start
+            tick(260)
+            tick(379)
+            c.call = {"id": "busy"}
+            tick(381)
+            c.call = None
+            self.h.voice = Mock(active=True)
+            tick(382)
+            self.h.voice = None
+            c.add("发出", "10000", "", "待确认", "pending")
+            tick(384)
+            c.change("pending", "已发送")
+            self.h.db.execute(
+                "INSERT INTO tasks(card,due) VALUES('CN',?)", (int(time.time()) + 10,)
+            )
+            tick(385)
+            self.h.db.execute("DELETE FROM tasks")
+            c.send.assert_not_called()
+            tick(386)
+            c.send.assert_called_once_with("reset_stack")
