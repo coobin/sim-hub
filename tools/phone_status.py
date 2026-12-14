@@ -3,8 +3,10 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+import time
 
 
 def status(report, account):
@@ -20,6 +22,23 @@ def status(report, account):
         ):
             return "online"
     return "offline"
+
+
+def qualify(prefix, directory, modem):
+    # Only use the configured endpoint. Nothing from the shared directory
+    # can choose an Asterisk command, endpoint, or destination.
+    request = directory / "usb-qualify"
+    try:
+        age = time.time() - request.lstat().st_mtime
+        request.unlink()
+        if 0 <= age < 45 and re.fullmatch(r"[a-zA-Z0-9_.-]+", modem):
+            subprocess.run(
+                [*prefix, "asterisk", "-rx", "pjsip qualify " + modem],
+                capture_output=True,
+                timeout=3,
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 if __name__ == "__main__":
@@ -47,3 +66,4 @@ if __name__ == "__main__":
             tmp.write(status(report, args.modem) + "\n")
             os.fchmod(tmp.fileno(), 0o644)
         os.replace(tmp.name, args.directory / "modem-status")
+        qualify(prefix, args.directory, args.modem)

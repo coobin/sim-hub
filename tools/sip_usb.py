@@ -42,7 +42,7 @@ def usb_net(config):
             return name
 
 
-def peer_for(config, iface):
+def peer_for(config, iface, counts=None, current=None):
     # Pin to a directly learned neighbor and the exact UDP flow. Never use
     # the SIP Contact header for route selection.
     neighbors = set()
@@ -52,7 +52,8 @@ def peer_for(config, iface):
             neighbors.add(addr)
     if not neighbors:
         return None
-    best, timeout = None, 0
+    candidates = {}
+    observed = {}
     with open("/proc/net/nf_conntrack") as flows:
         for line in flows:
             if (
@@ -64,13 +65,31 @@ def peer_for(config, iface):
             if fields[2] != "udp" or not fields[5].startswith("src="):
                 continue
             peer = fields[5][4:]
-            if peer not in neighbors or peer in (config.host, config.pbx):
+            if peer in (config.host, config.pbx):
                 continue
             if ipaddress.IPv4Address(peer) not in config.peers:
                 continue
-            if int(fields[4]) > timeout:
-                best, timeout = peer, int(fields[4])
-    return best
+            # Only the original direction counts. An OPTIONS request sent by
+            # the PBX can renew the timeout of an obsolete flow for minutes.
+            received = None
+            if len(fields) > 9 and fields[9].startswith("packets="):
+                received = int(fields[9].split("=")[1])
+            observed[peer] = received
+            if peer in neighbors:
+                candidates[peer] = int(fields[4])
+    if counts is not None:
+        active = {
+            ip for ip in candidates if ip not in counts or observed[ip] != counts[ip]
+        }
+        counts.clear()
+        counts.update(observed)
+        if current in active:
+            return current
+        if active:
+            return max(active, key=candidates.get)
+        if current:
+            return current if current in candidates else None
+    return max(candidates, key=candidates.get, default=None)
 
 
 def rule(config, iface, add, peer=None):
@@ -188,6 +207,7 @@ def remove_peer(config, iface, peer):
 
 def serve(config):
     iface = current = None
+    counts = {}
     ticks = 0
     try:
         while True:
@@ -199,10 +219,11 @@ def serve(config):
                             remove_peer(config, iface, current)
                         rule(config, iface, False)
                     iface, current, ticks = dev, None, 0
+                    counts.clear()
                 if iface:
                     if ticks % 30 == 0:
                         rule(config, iface, True)
-                    peer = peer_for(config, iface)
+                    peer = peer_for(config, iface, counts, current)
                     if peer and (peer != current or ticks % 15 == 0):
                         route(config, iface, peer, True)
                         if current and peer != current:

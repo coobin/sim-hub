@@ -44,6 +44,36 @@ class UsbRoutes(unittest.TestCase):
             ):
                 self.assertIsNone(sip_usb.peer_for(self.cfg, "testusb"))
 
+    def test_old_qualify_cannot_reclaim_the_new_modem_route(self):
+        old, new = "10.94.22.5", "10.94.22.6"
+        arp = "header\n" + "".join(f"{ip} 0x1 0x2 aa * testusb\n" for ip in (old, new))
+
+        def flow(ip, ttl, received, sent):
+            return (
+                f"ipv4 2 udp 17 {ttl} src={ip} dst=10.254.10.2 "
+                f"sport=5062 dport=16280 packets={received} bytes=999 "
+                f"src=10.1.0.3 dst={ip} sport=16280 dport=5062 packets={sent}\n"
+            )
+
+        counts = {}
+
+        def select(current, entries):
+            with (
+                patch.object(sip_usb.Path, "read_text", return_value=arp),
+                patch("builtins.open", mock_open(read_data=entries)),
+            ):
+                return sip_usb.peer_for(self.cfg, "testusb", counts, current)
+
+        self.assertEqual(select(None, flow(old, 100, 98, 62)), old)
+        self.assertEqual(select(old, flow(old, 179, 98, 63) + flow(new, 29, 1, 0)), new)
+        self.assertEqual(
+            select(new, flow(old, 168, 98, 63) + flow(new, 166, 8, 8)), new
+        )
+        self.assertEqual(
+            select(new, flow(old, 179, 98, 64) + flow(new, 164, 8, 8)), new
+        )
+        self.assertEqual(select(new, flow(old, 20, 99, 64) + flow(new, 160, 8, 8)), old)
+
     def test_dont_shadow_lan_route(self):
         with patch.object(sip_usb, "run") as run:
             run.return_value.stdout = '[{"dst":"10.1.0.0/24","dev":"eth0"}]'

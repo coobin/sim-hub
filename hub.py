@@ -120,6 +120,9 @@ class Hub:
         self.bridge.mkdir(exist_ok=True)
         self.modem_down = None
         self.usb_modem_down = None
+        self.usb_healthy_since = None
+        self.usb_rearmed = False
+        self.next_usb_qualify = 0
         self.modem_notified = False
         self.offline = None
         self.retry = 0
@@ -297,6 +300,8 @@ class Hub:
         c = self.cards["CN"]
         if self.demo or not os.getenv("SIP_CN") or not c.settings["calls"] or c.asleep:
             self.modem_down = self.usb_modem_down = None
+            self.usb_healthy_since = None
+            self.usb_rearmed = False
             return
         self.pbx_modem = self.contact("modem-status")
         fresh = c.fresh(now, 24) and c.verified
@@ -306,10 +311,9 @@ class Hub:
         missing_adapter = usb_only and c.info.get("sip_usb_ip") is False
         # A working control port does not imply a working USB network adapter.
         # Require independent confirmation from the PBX throughout the outage.
-        if (
-            missing_adapter
-            and server_down
-            and local_down
+        paired_usb = (
+            usb_only
+            and fresh
             and c.info.get("registered")
             and c.radio_key
             and c.usb_ready
@@ -317,7 +321,38 @@ class Hub:
             and c.usb_mode in ("auto", "usb")
             and c.mode == c.usb_mode
             and c.sip_path in (None, "usb")
+        )
+        if (
+            paired_usb
+            and self.pbx_modem == "online"
+            and c.info.get("sip_registered") is True
+            and c.info.get("sip_usb_ip") is True
+            and c.info.get("sip_active") == "usb"
         ):
+            if self.usb_healthy_since is None:
+                self.usb_healthy_since = now
+            elif now - self.usb_healthy_since >= 120:
+                self.usb_rearmed = True
+        else:
+            self.usb_healthy_since = None
+
+        lost_usb = paired_usb and missing_adapter and local_down
+        if (
+            lost_usb
+            and self.pbx_modem == "online"
+            and now >= self.next_usb_qualify
+            and os.getenv("CN_SIP_RECOVERY") == "1"
+        ):
+            # The PBX may still be displaying the previous OPTIONS result.
+            # Ask its local status collector for an expedited reachability check.
+            self.next_usb_qualify = now + 45
+            try:
+                from voice import atomic
+
+                atomic(self.bridge / "usb-qualify", "1")
+            except OSError:
+                log.warning("CN 无法请求 SIP 可达性检查")
+        if lost_usb and server_down:
             if self.usb_modem_down is None:
                 self.usb_modem_down = now
         else:
@@ -347,9 +382,8 @@ class Hub:
                 c.send("refresh_sip")
             except (OSError, RuntimeError):
                 pass
-        if now - self.modem_down < 120:
-            return
-        if not self.modem_notified:
+        alarm_due = now - self.modem_down >= 120
+        if alarm_due and not self.modem_notified:
             log.warning(
                 "CN 模组 SIP 持续离线，USB 语音网卡未就绪"
                 if missing_adapter
@@ -375,9 +409,10 @@ class Hub:
             not local_down
             or not c.info.get("registered")
             or self.pbx_modem == "online"
+            or (not usb_only and not alarm_due)
             or (
                 usb_only
-                and (self.usb_modem_down is None or now - self.usb_modem_down < 120)
+                and (self.usb_modem_down is None or now - self.usb_modem_down < 30)
             )
             or (self.voice and self.voice.active)
             or os.getenv("CN_SIP_RECOVERY") != "1"
@@ -386,7 +421,10 @@ class Hub:
             or now - c.activity < 90
         ):
             return
-        if time.time() - self.read("modem_reset", 0) < 3600:
+        # A separate USB outage after sustained recovery may need a new
+        # stack reset in the same hour. Never accelerate a failed recovery.
+        cooldown = 900 if usb_only and self.usb_rearmed else 3600
+        if time.time() - self.read("modem_reset", 0) < cooldown:
             return
         if self.db.execute(
             "SELECT 1 FROM history WHERE card='CN' AND kind='发出' AND moment>? AND state='待确认'",
@@ -399,6 +437,7 @@ class Hub:
         ).fetchone():
             return
         self.save("modem_reset", time.time())
+        self.usb_rearmed = False
         action = "reset_stack" if usb_only else "reboot_mcu"
         try:
             c.send(action)

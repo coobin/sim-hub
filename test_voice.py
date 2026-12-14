@@ -129,6 +129,29 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StatusTests(unittest.TestCase):
+    def test_usb_qualify_only_once_for_a_fresh_request(self):
+        from tools import phone_status
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            phone_status.subprocess, "run"
+        ) as run:
+            marker = Path(root) / "usb-qualify"
+            marker.touch()
+            os.utime(marker, (1, 1))
+            phone_status.qualify([], Path(root), "601")
+            run.assert_not_called()
+            marker.write_text("not an endpoint")
+            phone_status.qualify([], Path(root), "601")
+            phone_status.qualify([], Path(root), "601")
+            run.assert_called_once()
+            self.assertEqual(
+                run.call_args.args[0], ["asterisk", "-rx", "pjsip qualify 601"]
+            )
+
     def test_account_match(self):
         from tools.phone_status import status
 
