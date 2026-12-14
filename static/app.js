@@ -179,6 +179,8 @@ async function refresh(force = false) {
         c.name,
         c.settings,
         c.channels,
+        c.management,
+        c.info.sip_registered,
         c.asleep,
         c.online,
       ]),
@@ -261,7 +263,7 @@ function home() {
       return `<section class="tile ${k}"><svg class="city" viewBox="0 0 164 100" aria-hidden="true"><path d="${towers[k]} M0 92h164m-144 5h38m22 0h22m16 0h38"/></svg>
 <div class="row split">${tag(k)}${dot(status(c), status(c) === "已驻网")}</div>
 <h3>${esc(c.settings.alias || c.info.number) || "号码未设置"}</h3>
-<small class="row">${icon(c.asleep ? "plane" : "signal")}${c.info.signal ? esc(c.info.signal) + " dBm" : "—"} · ${k === "HK" ? "仅短信" : c.settings.calls ? "通话已启用" : "通话已关闭"}</small>
+<small class="row">${icon(c.asleep ? "plane" : "signal")}${c.info.signal ? esc(c.info.signal) + " dBm" : "—"} · ${connection(c)}</small>
 <div class="row quick">${btn("compose", "写短信", "square-pen", k)}${c.settings.calls ? btn("dial", "拨号", "phone", k) : ""}${tool("details", "线路详情", "ellipsis", k)}</div></section>`;
     })
     .join("")}</div>
@@ -425,15 +427,57 @@ const toggle = (key, label) => [
       ? "<span>—</span>"
       : `<input type="checkbox" class="switch" aria-label="${k} ${label}" data-key="${key}" data-card="${k}" ${c.settings[key] ? "checked" : ""} ${["record", "auto"].includes(key) && !c.settings.calls ? "disabled" : ""}>`,
 ];
+function connection(c) {
+  return c.management.active === "4g" ? "4G 管理" :
+    c.management.active === "usb" ? "USB 管理" : "管理离线";
+}
+
+function managementPanel() {
+  const modes = { usb: "USB", "4g": "4G", auto: "自动" };
+  return matrix("连接管理", [
+    ["管理方式", ({management:m}, k) =>
+      `<select class="link-mode" aria-label="${k} 管理方式" data-mode="${k}" ${m.switchable ? "" : "disabled"}>
+      ${Object.entries(modes).map(([v,label]) => `<option value="${v}" ${m.mode===v?"selected":""} ${v==="usb" && !m.usb_ready?"disabled":""}>${label}</option>`).join("")}</select>`],
+    ["当前通道", ({management:m}) =>
+      `<span class="link-state ${m.active?"connected":""}">${m.active ? modes[m.active] : "离线"}</span>`],
+    ["设备状态", ({management:m, online}) => {
+      if (!m.capable) return online ? "<span>待升级</span>" : "<span>未连接</span>";
+      if (m.mode !== m.reported) return "<span>同步中</span>";
+      return `<span>${m.usb_ready ? "USB 已接" : m.active ? "已生效" : "待连接"}</span>`;
+    }],
+    ["SIP 桥接", (c,k) => {
+      if (k==="HK") return "<span>不支持</span>";
+      if (!c.management.sip_configured) return "<span>未配分机</span>";
+      return toggle("calls","SIP 桥接")[1](c,k);
+    }],
+    ["SIP 网络", ({management:m}, k) => {
+      if (!m.sip_configured) return "<span>—</span>";
+      if (!m.sip_capable) return "<span>未支持切换</span>";
+      return `<select class="link-mode" aria-label="${k} SIP 网络" data-sip-path="${k}" ${m.sip_switchable ? "" : "disabled"}>
+        ${Object.entries(modes).map(([v,label]) => `<option value="${v}" ${m.sip_mode===v?"selected":""} ${v==="usb" && !m.sip_usb_ready?"disabled":""}>${label}</option>`).join("")}</select>`;
+    }],
+    ["SIP 状态", ({management:m,online,settings,info}) => {
+      if (!m.sip_configured) return "<span>—</span>";
+      if (!online) return "<span>未知</span>";
+      if (m.sip_capable && m.sip_mode!==m.sip_reported) return "<span>同步中</span>";
+      if (!info.sip_registered) return settings.calls ? "<span>未注册</span>" : "<span>已关闭</span>";
+      return `<span class="link-state connected">${m.sip_actual ? modes[m.sip_actual]+" · " : ""}已注册</span>`;
+    }],
+  ]).replace("</section>", `<div class="link-help">
+    <p>管理方式用于短信和设备控制，SIP 网络用于通话。两项可分别设置。</p>
+    <p>SIP 选 USB 时，断线会暂停远程通话。选自动时优先 USB，失联后可使用 4G 流量。切换网络会短暂重新注册。</p>
+    <p>管理切换需要 1.3.0 及以上脚本。USB 语音还需要配套脚本和服务器 USB 网卡。</p></div></section>`);
+}
+
 function settings() {
-  return `<div class="stack">${matrix("通话", [toggle("calls", "启用通话"), toggle("record", "通话录音"), toggle("auto", "自动接听"), ["接听等待", (c, k) => (k === "HK" ? "<span>—</span>" : btn("advanced", c.settings.rings + " 声", "", k))]])}${matrix(
+  return `<div class="stack">${managementPanel()}${matrix("通话", [...(latest.cards.some(c=>c.name!=="HK" && !c.management.sip_configured) ? [["本地通话", (c,k)=> c.management.sip_configured ? "<span>随 SIP</span>" : toggle("calls","本地通话")[1](c,k)]] : []), toggle("record", "通话录音"), toggle("auto", "自动接听"), ["接听等待", (c, k) => (k === "HK" ? "<span>—</span>" : btn("advanced", c.settings.rings + " 声", "", k))]])}${matrix(
     "线路偏好",
     [
       ["显示号码", (c, k) => btn("advanced", "修改", "", k)],
       [
         "空闲自动飞行",
         (c, k) =>
-          btn(
+          c.cellular ? "<span>4G 常在线</span>" : btn(
             "advanced",
             c.settings.idle ? c.settings.idle + " h" : "关闭",
             "",
@@ -463,6 +507,10 @@ function notify() {
     ]),
   )}<small>最近推送 · ${esc(latest.delivery)}</small></div>`;
 }
+function simTraffic(bytes) {
+  if (bytes < 1000) return bytes + " B";
+  return bytes < 1000000 ? (bytes / 1000).toFixed(1) + " KB" : (bytes / 1000000).toFixed(2) + " MB";
+}
 function devices() {
   return `<div class="tiles">${latest.cards
     .map((c) => {
@@ -470,15 +518,17 @@ function devices() {
         i = c.info;
       return `<section>${head(tag(k), dot(status(c), status(c) === "已驻网"))}<h3>${esc(c.settings.alias || i.number) || "未读取号码"}</h3>${Object.entries(
         {
-          串口: c.port,
+          连接方式: c.port,
           固件: i.version,
           漫游: i.roaming == null ? null : i.roaming ? "是" : "否",
           "模组 SIP":
             i.sip_registered == null
               ? null
               : i.sip_registered
-                ? "已注册"
+                ? ({usb:"USB · 已注册", "4g":"4G · 已注册"}[c.management.sip_actual] || "已注册")
                 : "未注册",
+          ...(Number.isFinite(i.mobile_up) && Number.isFinite(i.mobile_down)
+            ? {"开机流量（含 USB）": simTraffic(i.mobile_up + i.mobile_down)} : {}),
           RSRP: i.signal,
           RSRQ: i.rsrq,
           RSSI: i.rssi,
@@ -493,7 +543,7 @@ function devices() {
         )
         .join(
           "",
-        )}<div class="row wrap">${btn("details", "详情", "info", k)}${btn(c.asleep ? "resume" : "fly", c.asleep ? "恢复网络" : "飞行模式", "plane", k)}${btn("reset", "重置网络", "rotate-cw", k)}${btn("reboot", "重启", "power", k)}</div></section>`;
+        )}<div class="row wrap">${btn("details", "详情", "info", k)}${c.cellular?"":btn(c.asleep ? "resume" : "fly", c.asleep ? "恢复网络" : "飞行模式", "plane", k)}${btn("reset", "重置网络", "rotate-cw", k)}${btn("reboot", "重启", "power", k)}</div></section>`;
     })
     .join("")}</div>`;
 }
@@ -655,7 +705,7 @@ function details(k) {
     i = c.info;
   modal(
     k + " · 线路详情",
-    `<p>${esc(i.number) || "未读取号码"} · ${status(c)}</p><small>ICCID</small>${esc(i.iccid) || "—"}<small>IMSI</small>${esc(i.imsi) || "—"}<small>串口</small>${esc(c.port)}<div class="row wrap">${btn("advanced", "线路偏好", "settings", k)}${latest.demo ? btn("incoming", "模拟收信", "mail", k) + (c.settings.calls ? btn("ring", "模拟来电", "phone", k) : "") : ""}</div>`,
+    `<p>${esc(i.number) || "未读取号码"} · ${status(c)}</p><small>ICCID</small>${esc(i.iccid) || "—"}<small>IMSI</small>${esc(i.imsi) || "—"}<small>连接方式</small>${esc(c.port)}<div class="row wrap">${btn("advanced", "线路偏好", "settings", k)}${latest.demo ? btn("incoming", "模拟收信", "mail", k) + (c.settings.calls ? btn("ring", "模拟来电", "phone", k) : "") : ""}</div>`,
   );
 }
 const rulesSave = (key, values) =>
@@ -805,13 +855,13 @@ async function click(a, v) {
           "text",
           'maxlength="32"',
         ) +
-          field(
+          (card(k).cellular ? "<small>4G 管理需要持续联网，已停用自动飞行。</small>" : field(
             "空闲几小时后进入飞行模式（0 关闭）",
             "idle",
             cfg.idle,
             "number",
             'required min="0" max="720"',
-          ) +
+          )) +
           (k === "HK"
             ? ""
             : field(
@@ -922,9 +972,36 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("change", (e) => {
   const el = e.target;
+  if (el.dataset.sipPath) {
+    const k = el.dataset.sipPath, mode = el.value;
+    el.value = card(k).management.sip_mode;
+    if (mode === el.value) return;
+    if (mode !== "usb" && !confirm(k + " 的 SIP 注册和通话将允许使用移动数据，确认切换？")) return;
+    run(async () => {
+      await api("sip-path/" + k, { mode }, "PUT");
+      await refresh(true);
+      toast(k + " SIP 网络已保存，请查看注册状态");
+    });
+    return;
+  }
+  if (el.dataset.mode) {
+    const k = el.dataset.mode, mode = el.value;
+    el.value = card(k).management.mode;
+    if (mode === el.value) return;
+    const roaming = k !== "CN" && mode !== "usb";
+    if (roaming && !confirm(k + " 将允许使用移动数据，包括自动切换后的后台连接，可能产生漫游费用。确认启用？")) return;
+    run(async () => {
+      await api("management/" + k, { mode, confirm_roaming: roaming }, "PUT");
+      await refresh(true);
+      toast(k + " 管理方式已保存，请查看当前通道");
+    });
+    return;
+  }
   if (el.dataset.key) {
     const checked = el.checked;
     el.checked = !checked;
+    if (el.dataset.key === "calls" && card(el.dataset.card).management.sip_configured &&
+      !confirm(el.dataset.card + (checked ? (card(el.dataset.card).management.sip_mode==="usb" ? " 将启用 USB 通话。" : " 将启用 SIP，可能产生移动数据费用。") : " 将停用 SIP 和远程通话。") + "模组将短暂重启，确认继续？")) return;
     run(async () => {
       await save(el.dataset.card, { [el.dataset.key]: checked });
       await refresh(true);

@@ -1,0 +1,239 @@
+"""Keep a LuatOS USB SIP endpoint local to one Linux host and one USB port.
+
+Run on the PBX host. NetworkManager must already own the dedicated host
+address with never-default set. No DHCP client, default route or IP forwarding
+is needed. Only learn a /32 from the USB neighbor sending SIP to this host.
+"""
+
+import argparse
+import ipaddress
+import json
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+
+
+def run(*args, check=True):
+    return subprocess.run(args, capture_output=True, text=True, check=check, timeout=6)
+
+
+def usb_net(config):
+    base = Path("/sys/bus/usb/devices") / config.slot
+    if not base.exists():
+        return None
+    if any(
+        (base / k).read_text().strip() != v
+        for k, v in [("idVendor", "19d1"), ("idProduct", "0001")]
+    ):
+        return None
+    ports = list(Path(str(base) + ":1.0/net").glob("*"))
+    if len(ports) == 1:
+        name = ports[0].name
+        if (
+            " " + config.host + "/"
+            in run("ip", "-4", "-o", "address", "show", "dev", name).stdout
+        ):
+            return name
+
+
+def peer_for(config, iface):
+    # Pin to a directly learned neighbor and the exact UDP flow. Never use
+    # the SIP Contact header for route selection.
+    neighbors = set()
+    for row in Path("/proc/net/arp").read_text().splitlines()[1:]:
+        addr, _, flags, _, _, dev = row.split()
+        if dev == iface and int(flags, 16) & 2:
+            neighbors.add(addr)
+    if not neighbors:
+        return None
+    best, timeout = None, 0
+    with open("/proc/net/nf_conntrack") as flows:
+        for line in flows:
+            if (
+                f" dst={config.host} sport={config.source} dport={config.port} "
+                not in line
+            ):
+                continue
+            fields = line.split()
+            if fields[2] != "udp" or not fields[5].startswith("src="):
+                continue
+            peer = fields[5][4:]
+            if peer not in neighbors or peer in (config.host, config.pbx):
+                continue
+            if ipaddress.IPv4Address(peer) not in config.peers:
+                continue
+            if int(fields[4]) > timeout:
+                best, timeout = peer, int(fields[4])
+    return best
+
+
+def rule(config, iface, add):
+    args = ("iptables", "-w", "3", "-t", "nat")
+    tag = ("-m", "comment", "--comment", "simhub-usb-" + config.slot)
+    incoming = (
+        "PREROUTING",
+        "-i",
+        iface,
+        "-s",
+        str(config.peers),
+        "-d",
+        config.host,
+        "-p",
+        "udp",
+    )
+    # Asterisk binds media to the SIP transport's address. Map both possible
+    # first-packet directions. The reverse path is handled by conntrack.
+    specs = (
+        (
+            *incoming,
+            "--sport",
+            config.source,
+            "--dport",
+            config.port,
+            *tag,
+            "-j",
+            "DNAT",
+            "--to-destination",
+            config.pbx + ":" + config.port,
+        ),
+        (
+            *incoming,
+            "--sport",
+            config.module_rtp,
+            "--dport",
+            config.rtp,
+            *tag,
+            "-j",
+            "DNAT",
+            "--to-destination",
+            config.pbx,
+        ),
+        (
+            "POSTROUTING",
+            "-o",
+            iface,
+            "-s",
+            config.pbx,
+            "-d",
+            str(config.peers),
+            "-p",
+            "udp",
+            "--sport",
+            config.rtp,
+            "--dport",
+            config.module_rtp,
+            *tag,
+            "-j",
+            "SNAT",
+            "--to-source",
+            config.host,
+        ),
+    )
+    for spec in specs:
+        exists = run(*args, "-C", *spec, check=False).returncode == 0
+        if exists != add:
+            run(*args, "-I" if add else "-D", *spec)
+
+
+def route(config, iface, peer, add):
+    spec = (
+        peer + "/32",
+        "dev",
+        iface,
+        "src",
+        config.host,
+        "proto",
+        "static",
+        "metric",
+        "42781",
+    )
+    if not add:
+        run("ip", "route", "del", *spec, check=False)
+        return
+    # Do not shadow a LAN, VPN, Docker network, or any existing non-default route.
+    matches = json.loads(
+        run("ip", "-j", "-4", "route", "show", "match", peer + "/32").stdout
+    )
+    if any(
+        r["dst"] == peer
+        and r.get("dev") == iface
+        and r.get("metric") == 42781
+        and r.get("prefsrc") == config.host
+        for r in matches
+    ):
+        return
+    if any(r["dst"] != "default" for r in matches):
+        if not any(r.get("dev") == iface and r.get("scope") == "link" for r in matches):
+            raise RuntimeError("USB peer conflicts with an existing route")
+        return
+    run("ip", "route", "add", *spec)
+    print("SIP return route installed on", iface, flush=True)
+
+
+def serve(config):
+    iface = current = None
+    ticks = 0
+    try:
+        while True:
+            try:
+                dev = usb_net(config) if not iface or ticks % 5 == 0 else iface
+                if dev != iface:
+                    if iface:
+                        if current:
+                            route(config, iface, current, False)
+                        rule(config, iface, False)
+                    iface, current, ticks = dev, None, 0
+                if iface:
+                    if ticks % 30 == 0:
+                        rule(config, iface, True)
+                    peer = peer_for(config, iface)
+                    if peer and (peer != current or ticks % 15 == 0):
+                        route(config, iface, peer, True)
+                        if current and peer != current:
+                            route(config, iface, current, False)
+                        current = peer
+                ticks += 1
+            except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+                print("USB SIP retry:", str(e), flush=True)
+                ticks = 0
+                time.sleep(2)
+            time.sleep(1 if current else 0.5)
+    finally:
+        if iface:
+            if current:
+                route(config, iface, current, False)
+            rule(config, iface, False)
+
+
+def stop(*_):
+    raise SystemExit
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slot", required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--pbx", required=True)
+    parser.add_argument("--peers", required=True, type=ipaddress.IPv4Network)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--source", type=int, default=5062)
+    parser.add_argument("--rtp", default="18000:18019")
+    parser.add_argument("--module-rtp", default="40000:40001")
+    cfg = parser.parse_args()
+    for r in (cfg.rtp, cfg.module_rtp):
+        if not re.fullmatch(r"[0-9]+:[0-9]+", r):
+            parser.error("expected a UDP port range")
+        first, last = map(int, r.split(":"))
+        if not 0 < first <= last < 65536:
+            parser.error("invalid UDP port range")
+    if not re.fullmatch(r"\d+-\d+(\.\d+)*", cfg.slot):
+        parser.error("invalid USB slot")
+    for key in (cfg.pbx, cfg.host):
+        ipaddress.IPv4Address(key)
+    if not cfg.peers.is_private or cfg.peers.prefixlen < 8:
+        parser.error("private IPv4 prefix required")
+    cfg.port, cfg.source = str(cfg.port), str(cfg.source)
+    signal.signal(signal.SIGTERM, stop)
+    serve(cfg)

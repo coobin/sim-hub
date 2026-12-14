@@ -1,5 +1,6 @@
 import asyncio
 import channels
+import cellular
 import os
 import re
 import secrets
@@ -113,7 +114,16 @@ async def lifespan(app):
     else:
         paths = {k: os.getenv("PORT_" + k) for k in CARDS}
         bound = [os.path.realpath(p) for p in paths.values() if p]
-        if not bound or len(set(bound)) != len(bound):
+        for k, c in hub.cards.items():
+            secret = os.getenv("DEVICE_KEY_" + k)
+            if secret:
+                if not re.fullmatch("[0-9a-f]{64}", secret) or not c.pin:
+                    raise RuntimeError("4G 设备密钥或绑定不完整")
+                c.radio_key = secret.encode()
+                c.wireless_only = not paths[k]
+        if (not bound and not any(c.radio_key for c in hub.cards.values())) or len(
+            set(bound)
+        ) != len(bound):
             raise RuntimeError("需指定串口，且串口不能重复")
         jobs = [
             asyncio.create_task(hub.cards[k].connect(p)) for k, p in paths.items() if p
@@ -211,10 +221,22 @@ async def state(before: int = 0):
                 settings=c.settings,
                 info=c.info,
                 asleep=c.asleep,
-                port=os.getenv("PORT_" + c.name, "模拟串口" if demo else "未配置"),
+                port=(
+                    "4G · WSS"
+                    if c.remote
+                    else (
+                        "4G · 等待连接"
+                        if c.wireless_only
+                        else os.getenv(
+                            "PORT_" + c.name, "模拟串口" if demo else "未配置"
+                        )
+                    )
+                ),
+                cellular=bool(c.remote or c.mode != "usb"),
+                management=c.management(),
                 channels=channels.available(hub, c.name),
                 call=c.call,
-                online=demo or bool(c.last and time.monotonic() - c.last < 30),
+                online=demo or c.fresh(),
             )
         )
     rows = [
@@ -273,6 +295,59 @@ class Format(BaseModel):
     body: str = Field("", max_length=2000)
 
 
+class Management(BaseModel):
+    mode: Literal["usb", "auto", "4g"]
+    confirm_roaming: bool = False
+
+
+@app.put("/api/sip-path/{name}")
+async def sip_path(name: str, cfg: Management):
+    c = get_card(name)
+    state = c.management()
+    if not state["sip_capable"]:
+        raise HTTPException(409, "该卡未配置分机或脚本不支持 USB 语音")
+    if not state["sip_switchable"] or (hub.voice and hub.voice.active):
+        raise HTTPException(409, "请在线路在线、已唤醒且没有通话时切换")
+    if cfg.mode == "usb" and not state["sip_usb_ready"]:
+        raise HTTPException(409, "USB 语音网卡未就绪，请检查数据线和服务器网络")
+    if cfg.mode != "usb" and c.settings["idle"]:
+        raise HTTPException(409, "请先关闭自动飞行")
+    hub.save("sip_path:" + name, cfg.mode)
+    c.sip_path = cfg.mode
+    c.poll_at = 0
+    if c.remote:
+        c.remote.sync()
+    return c.management()
+
+
+@app.put("/api/management/{name}")
+async def management(name: str, cfg: Management):
+    c = get_card(name)
+    state = c.management()
+    if not state["capable"]:
+        raise HTTPException(409, "需连接已配对的 1.3.0 或更高版本脚本")
+    if not state["switchable"] or (name == "CN" and hub.voice and hub.voice.active):
+        raise HTTPException(409, "请在线路在线、已唤醒且没有通话时切换")
+    if hub.db.execute(
+        "SELECT 1 FROM history WHERE card=? AND kind='发出' AND state='待确认' AND moment>?",
+        (name, time.time() - 180),
+    ).fetchone():
+        raise HTTPException(409, "请等待短信发送完成")
+    if cfg.mode == "usb" and not c.usb_ready:
+        raise HTTPException(409, "请先用数据线接到服务器，等待 USB 身份验证通过")
+    if cfg.mode != "usb":
+        if c.settings["idle"]:
+            raise HTTPException(409, "请先关闭自动飞行")
+        if name != "CN" and not cfg.confirm_roaming:
+            raise HTTPException(409, "启用移动数据前请确认漫游费用")
+    hub.save("management:" + name, cfg.mode)
+    c.preference = cfg.mode
+    c.poll_at = 0
+    if c.remote:
+        c.remote.sync()
+    return c.management()
+
+
 class Settings(BaseModel):
     alias: str = Field("", max_length=32)
     auto: bool = False
@@ -299,6 +374,8 @@ async def settings(name: str, cfg: Settings):
         and (cfg.alert or cfg.modem_alert)
     ):
         raise HTTPException(400, "该卡不支持此选项")
+    if cfg.idle and (c.remote or c.mode != "usb"):
+        raise HTTPException(409, "4G 管理需要保持联网，不能自动飞行")
     if c.call and any(
         getattr(cfg, k) != c.settings[k] for k in ("auto", "calls", "rings", "record")
     ):
@@ -311,6 +388,8 @@ async def settings(name: str, cfg: Settings):
     c.activity = time.monotonic()
     c.settings = cfg.model_dump()
     hub.save(name, c.settings)
+    if c.remote:
+        c.remote.sync()
     if name == "CN":
         sync_pbx()
     return {"ok": True}
@@ -437,7 +516,7 @@ async def block(rules: list[str]):
         atomic(hub.bridge / "filter-active", "1")
     hub.save("blocked", rules)
     for c in hub.cards.values():
-        if c.port and c.verified and c.name != "HK" and c.settings["auto"]:
+        if c.available() and c.verified and c.name != "HK" and c.settings["auto"]:
             try:
                 c.configure()
             except (OSError, RuntimeError):
@@ -611,3 +690,9 @@ async def test_destination(card: str, kind: str):
     if not await channels.deliver(hub, card, kind, "测试通知", "SIM Hub 通知测试"):
         raise HTTPException(502, "测试失败，请检查渠道配置")
     return {"ok": True}
+
+
+@app.websocket("/device/v1/{name}")
+async def device(ws: WebSocket, name: str):
+    c = hub.cards.get(name)
+    await cellular.serve(ws, c, c.radio_key if c and not demo else None)

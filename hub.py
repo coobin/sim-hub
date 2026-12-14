@@ -3,6 +3,9 @@
 import asyncio
 import base64
 import hashlib
+import hmac
+import secrets
+from cellular import mac
 import json
 import logging
 import os
@@ -257,7 +260,7 @@ class Hub:
                 c.call
                 or c.asleep
                 or not self.demo
-                and (not c.port or not c.last or time.monotonic() - c.last > 30)
+                and (not c.available() or not c.fresh())
             ):
                 continue
             # Reserve the next slot before submitting to avoid duplicate paid sends.
@@ -295,7 +298,7 @@ class Hub:
             self.modem_down = None
             return
         self.pbx_modem = self.contact("modem-status")
-        fresh = bool(c.last and now - c.last <= 24 and c.verified)
+        fresh = c.fresh(now, 24) and c.verified
         local_down = fresh and c.info.get("sip_registered") is False
         server_down = self.pbx_modem == "offline"
         if not local_down and not server_down:
@@ -309,6 +312,19 @@ class Hub:
             return
         if self.modem_down is None:
             self.modem_down = now
+        if (
+            server_down
+            and fresh
+            and not c.call
+            and ((c.remote and c.remote.lite) or (not c.remote and c.usb_ready))
+            and now - self.modem_down >= 15
+            and now >= c.next_sip_refresh
+        ):
+            c.next_sip_refresh = now + 120
+            try:
+                c.send("refresh_sip")
+            except RuntimeError:
+                pass
         if now - self.modem_down < 120:
             return
         if not self.modem_notified:
@@ -329,9 +345,10 @@ class Hub:
             not local_down
             or not c.info.get("registered")
             or self.pbx_modem == "online"
+            or c.info.get("sip_path") == "usb"
             or os.getenv("CN_SIP_RECOVERY") != "1"
             or c.call
-            or not c.port
+            or not c.available()
             or now - c.activity < 90
         ):
             return
@@ -410,6 +427,12 @@ class Hub:
 class Card:
     def __init__(self, hub, name):
         self.hub, self.name = hub, name
+        self.remote = self.radio_key = None
+        self.wireless_only = False
+        self.usb_last = self.poll_at = self.next_sip_refresh = 0
+        self.usb_nonce = self.usb_mode = None
+        self.preference = hub.read("management:" + name)
+        self.sip_path = hub.read("sip_path:" + name)
         self.port = self.call = self.audio = None
         self.last = 0
         self.info = {}
@@ -444,20 +467,126 @@ class Card:
             "UPDATE history SET state=? WHERE card=? AND ref=?", (state, self.name, ref)
         )
 
+    def fresh(self, now=None, limit=30):
+        if self.remote and self.remote.lite:
+            limit = 60
+        if now is None:
+            now = time.monotonic()
+        return bool(self.last and now - self.last < limit)
+
+    @property
+    def mode(self):
+        if not self.radio_key and not self.hub.demo:
+            return "usb"
+        return self.preference or ("4g" if self.name == "CN" else "usb")
+
+    @property
+    def usb_ready(self):
+        return self.hub.demo or bool(
+            self.port and self.usb_last and time.monotonic() - self.usb_last < 14
+        )
+
+    def management(self):
+        demo = self.hub.demo
+        online = demo or (self.fresh() and self.verified)
+        actual = "4g" if self.remote or (demo and self.mode == "4g") else "usb"
+        reported = (
+            self.mode
+            if demo
+            else (self.usb_mode if self.usb_ready else self.info.get("link_mode"))
+        )
+        capable = demo or bool(self.radio_key and reported in ("usb", "auto", "4g"))
+        sip = json.loads(os.getenv("SIP_" + self.name) or "{}")
+        configured = all(
+            sip.get(k)
+            for k in (
+                "sip_username",
+                "sip_password",
+                "sip_server_addr",
+                "remote_sip_uri",
+            )
+        )
+        if demo:
+            configured = self.name == "CN"
+        reported_sip = (self.sip_path or "usb") if demo else self.info.get("sip_path")
+        usb_sip = bool(
+            configured and self.name == "CN" and reported_sip in ("usb", "4g", "auto")
+        )
+        actual_sip = None
+        if configured and online and self.info.get("sip_registered"):
+            reported_active = self.info.get("sip_active")
+            if reported_active in ("usb", "4g"):
+                actual_sip = reported_active
+        return dict(
+            mode=self.mode,
+            active=actual if online else None,
+            reported=reported,
+            usb_ready=self.usb_ready,
+            capable=capable,
+            sip_configured=configured,
+            sip_capable=usb_sip,
+            sip_mode=(self.sip_path or reported_sip) if usb_sip else None,
+            sip_reported=reported_sip if usb_sip and online else None,
+            sip_actual=actual_sip,
+            sip_switchable=bool(
+                usb_sip and online and not self.asleep and not self.call
+            ),
+            sip_usb_ready=bool(
+                self.usb_ready and (demo or self.info.get("sip_usb_ip"))
+            ),
+            switchable=bool(
+                capable
+                and (online or self.usb_ready)
+                and not self.call
+                and not self.asleep
+            ),
+        )
+
+    def available(self):
+        return self.remote is not None or bool(self.port)
+
+    def provision(self):
+        raw = os.getenv("SIP_" + self.name)
+        if not raw or not self.verified or not self.last or self.call:
+            return None
+        cfg = json.loads(raw)
+        # Never send extra account keys to legacy firmware (it reboots on changes).
+        if (
+            self.name == "CN"
+            and self.sip_path in ("usb", "4g", "auto")
+            and self.info.get("sip_path") in ("usb", "4g", "auto")
+        ):
+            cfg["sip_path"] = self.sip_path
+        if not self.settings["calls"]:
+            cfg.update(sip_username="", sip_password="", remote_sip_uri="")
+        return cfg
+
     def send(self, action, **fields):
         if self.hub.demo:
             return
         if not self.verified and action != "get_status":
             raise RuntimeError("卡片身份未核实")
+        if self.remote is not None:
+            if not self.fresh():
+                raise RuntimeError("4G 线路未就绪")
+            return self.remote.send(action, **fields)
         if not self.port:
-            raise RuntimeError("串口未连接")
+            raise RuntimeError("设备未连接")
+        if (
+            self.info.get("link_mode")
+            and action != "get_status"
+            and (not self.fresh() or not self.usb_ready or self.usb_mode == "4g")
+        ):
+            raise RuntimeError("管理通道切换中，请稍后重试")
         packet = encode(action, **fields)
         if self.port.write(packet) != len(packet):
             raise RuntimeError("串口写入不完整")
 
     def configure(self):
-        self.send(
-            "set_call_config",
+        self.send("set_call_config", **self.call_config())
+
+    def call_config(self):
+        return dict(
             auto_answer_enabled=self.settings["calls"]
             and self.settings["auto"]
             and not self.hub.read("blocked", [])
@@ -484,6 +613,10 @@ class Card:
                 raise RuntimeError("通话期间不可重启")
             self.send("reboot_mcu" if action == "reboot" else "reset_stack")
             return
+        if action in ("fly", "resume") and (
+            self.remote is not None or self.mode != "usb"
+        ):
+            raise RuntimeError("4G 管理依赖蜂窝网络，无法远程开启飞行模式")
         if action in ("fly", "resume"):
             if self.call:
                 raise RuntimeError("通话期间不可切换网络")
@@ -502,6 +635,8 @@ class Card:
             return
         if self.name == "HK" or not self.settings["calls"]:
             raise RuntimeError("通话未启用")
+        if self.remote and action in ("dial", "answer"):
+            raise RuntimeError("4G 接听和拨号需要启用 SIP 语音桥接")
         if action == "dial" and not self.call:
             ref = uuid.uuid4().hex
             self.send("dial_call", to=number, call_id=ref)
@@ -605,9 +740,30 @@ class Card:
                     "ts": int(time.time()),
                     "version": data.get("version"),
                     "sip": data.get("sip_registered"),
+                    "sip_path": data.get("sip_path"),
+                    "sip_active": data.get("sip_active"),
+                    "sip_usb_ip": data.get("sip_usb_ip"),
+                    "sip_usb_test": data.get("sip_usb_test"),
+                    "mobile_up": data.get("mobile_up"),
+                    "mobile_down": data.get("mobile_down"),
+                    "registered": bool(mobile.get("is_registered")),
+                    "active": "4g" if self.remote else "usb",
+                    "mode": data.get("link_mode"),
                 },
             )
-            self.info = {k: data.get(k) for k in ("version", "sip_registered")}
+            self.info = {
+                k: data.get(k)
+                for k in (
+                    "version",
+                    "sip_registered",
+                    "link_mode",
+                    "sip_path",
+                    "sip_active",
+                    "sip_usb_ip",
+                    "mobile_up",
+                    "mobile_down",
+                )
+            }
             self.info.update(
                 registered=bool(mobile.get("is_registered")),
                 number=mobile.get("number") or os.getenv("NUMBER_" + self.name, ""),
@@ -623,6 +779,18 @@ class Card:
                 mem=data.get("mem_kb"),
             )
         elif kind == "incoming_sms":
+            eid = str(data.get("eid", ""))
+            if eid and not re.fullmatch("[0-9a-f]{32}", eid):
+                return
+            if (
+                eid
+                and self.hub.db.execute(
+                    "SELECT 1 FROM history WHERE card=? AND kind='收到' AND ref=?",
+                    (self.name, eid),
+                ).fetchone()
+            ):
+                self.send("event_ack", eid=eid)
+                return
             text = str(data.get("content", ""))
             muted = any(
                 w.casefold() in text.casefold() for w in self.hub.read("words", [])
@@ -632,16 +800,25 @@ class Card:
                 peer,
                 text,
                 "已过滤" if muted else "已接收",
-                uuid.uuid4().hex,
+                eid or uuid.uuid4().hex,
                 muted,
             )
             if not muted:
                 self.hub.note(self.name, "新短信", peer + "\n" + text)
+            if eid:
+                self.send("event_ack", eid=eid)
         elif kind == "sms_send_result":
-            self.change(
-                str(data.get("request_id", "")),
-                "已发送" if data.get("success") else "发送失败",
+            self.hub.db.execute(
+                "UPDATE history SET state=? WHERE card=? AND kind='发出' AND ref=?",
+                (
+                    "已发送" if data.get("success") else "发送失败",
+                    self.name,
+                    str(data.get("request_id", "")),
+                ),
             )
+            eid = str(data.get("eid", ""))
+            if re.fullmatch("[0-9a-f]{32}", eid):
+                self.send("event_ack", eid=eid)
         elif (
             kind == "cmd_response"
             and data.get("action") == "dial_call"
@@ -720,45 +897,92 @@ class Card:
             elif kind == "call_record_end":
                 self.close_audio()
 
+    def poll_usb(self):
+        fields = {"server_epoch": int(time.time())}
+        # Keep a physical presence check even if WSS owns the command stream.
+        # Never forward account credentials to a standby or unverified port.
+        if self.radio_key:
+            self.usb_nonce = secrets.token_hex(12)
+            target = "" if self.call or self.asleep else self.mode
+            fields.update(
+                probe=self.usb_nonce,
+                management=target,
+                proof=mac(self.radio_key, "usb:" + self.usb_nonce + ":" + target),
+            )
+        if not self.remote and self.fresh() and self.verified:
+            cfg = self.provision()
+            if cfg and (not self.info.get("link_mode") or self.usb_ready):
+                fields["sip"] = cfg
+        packet = encode("get_status", **fields)
+        if self.port.write(packet) != len(packet):
+            raise RuntimeError("USB 状态请求失败")
+        if (
+            not self.remote
+            and self.verified
+            and self.fresh()
+            and self.name != "HK"
+            and (
+                not self.info.get("link_mode")
+                or (self.usb_ready and self.usb_mode != "4g")
+            )
+        ):
+            self.configure()
+
+    def usb_packet(self, packet):
+        if packet.get("type") == "usb_ready":
+            tag = packet.get("proof")
+            mode = packet.get("link_mode")
+            if (
+                self.usb_nonce
+                and mode in ("usb", "4g", "auto")
+                and isinstance(tag, str)
+                and re.fullmatch("[0-9a-f]{64}", tag)
+                and hmac.compare_digest(
+                    tag, mac(self.radio_key, "ok:" + self.usb_nonce + ":" + mode)
+                )
+            ):
+                self.usb_mode = mode
+                self.usb_last = time.monotonic()
+                self.usb_nonce = None
+            return
+        if not self.remote:
+            self.event(packet)
+
     async def connect(self, path):
         while True:
+            if not os.path.exists(path):
+                await asyncio.sleep(1)
+                continue
             try:
                 with serial.Serial(
                     path, 115200, timeout=0, write_timeout=0.5, exclusive=True
                 ) as port:
-                    self.verified = not self.pin
+                    if not self.remote:
+                        self.verified = not self.pin
                     self.port = port
                     parser = Reader()
-                    refresh = 0
+                    self.poll_at = 0
                     while True:
-                        if time.monotonic() >= refresh:
-                            payload = {"server_epoch": int(time.time())}
-                            provision = os.getenv("SIP_" + self.name)
-                            if (
-                                provision
-                                and self.verified
-                                and self.last
-                                and not self.call
-                            ):
-                                cfg = json.loads(provision)
-                                if not self.settings["calls"]:
-                                    cfg.update(
-                                        sip_username="",
-                                        sip_password="",
-                                        remote_sip_uri="",
-                                    )
-                                payload["sip"] = cfg
-                            self.send("get_status", **payload)
-                            if self.verified and self.name != "HK":
-                                self.configure()
-                            refresh = time.monotonic() + 10
+                        if time.monotonic() >= self.poll_at:
+                            self.poll_usb()
+                            self.poll_at = time.monotonic() + 5
                         for packet in parser.feed(port.read(16384)):
-                            self.event(packet)
-                        await asyncio.sleep(0.02)
-            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                log.warning("%s 设备通信异常，稍后重连", self.name)
+                            self.usb_packet(packet)
+                        await asyncio.sleep(0.05)
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                serial.SerialException,
+            ):
+                log.warning("%s USB 设备通信异常，稍后重连", self.name)
             finally:
-                self.port = None
-                self.last = 0
-                self.close_audio()
-            await asyncio.sleep(4)
+                self.port = self.usb_nonce = None
+                self.usb_last = 0
+                if not self.remote:
+                    self.last = 0
+                    self.verified = not self.pin
+                    self.close_audio()
+            await asyncio.sleep(2)

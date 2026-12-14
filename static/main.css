@@ -859,3 +859,26 @@ audio {
     font-size: 13px;
   }
 }
+
+.grid .link-mode {
+  width: min(100px, 92%);
+  min-width: 0;
+  padding: 7px 3px;
+  text-align: center;
+  cursor: pointer;
+}
+.link-mode:disabled { cursor: default; }
+.link-state { color: var(--muted); }
+.link-state.connected { color: var(--accent); font-weight: 600; }
+.link-help {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 14px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.75;
+}
+@media (max-width: 540px) {
+  .grid:has(.link-mode) { grid-template-columns: 1.2fr repeat(3,minmax(0,1fr)); font-size: 12px; }
+  .grid .link-mode { font-size: 13px; padding-inline: 1px; }
+}

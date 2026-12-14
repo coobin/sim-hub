@@ -61,7 +61,7 @@ class Voice:
             if (
                 self.active
                 or not self.card.settings["calls"]
-                or not self.card.port
+                or not self.card.available()
                 or not self.card.verified
                 or not self.card.info.get("sip_registered")
             ):
