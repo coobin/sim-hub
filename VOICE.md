@@ -8,7 +8,7 @@
 4. 将专用共享目录同时映射到控制台 data/live/bridge 与 PBX 的 /recordings，将其 outgoing 子目录挂载为 PBX 的呼叫文件目录。两个进程需具备读写权限。只允许受信任服务访问此目录，写入呼叫文件能够发起真实呼叫。呼叫文件的创建目录与 outgoing 必须在同一文件系统。
 5. 外呼使用 Local/数字@web-out/n。拨号计划应校验 WEBTIME 时效、目标号段与 calls-disabled 标记，保留 WEBRID 作为本次唯一 ID，使用配套签名把 ID 传给模组。应答后呼叫文件启动 AudioSocket。网页取消后应立即释放手机侧和模组侧通话。手机 SIP 分机的挂断处理器需把此次 ID 写到 phone-ended。禁止使用任意号码直通的开放中继。
 6. 呼入时用模组返回的 web_pickup_key.recording_id 作为关联键，与手机分机并行等待 pickup-关联键 文件。网页应答后，PBX 读取该文件的 36 字节 UUID，执行 Answer() 和 AudioSocket(UUID,127.0.0.1:16289)。文件未出现时不能提前接通。caller-关联键 用于关联来电号码。若启用录音，PBX 应以关联键为文件名生成 WAV 并遵守 enabled 标记。通话需要遵守当地录音告知要求。
-7. 宿主机监控程序需按 README 提供 phone-status。联调时先做本机 Echo 测试，再用可控号码测试呼入、接通前挂断、双向音量、录音、重新拨号。不要在自动化测试里使用运营商号码。
+7. 宿主机监控程序需按[部署说明](DEPLOY.md#网页通话与离线提醒)提供 phone-status。联调时先做本机 Echo 测试，再用可控号码测试呼入、接通前挂断、双向音量、录音、重新拨号。不要在自动化测试里使用运营商号码。
 
 手机端状态采集示例（由宿主机定时运行，每 15 秒一次）
 
@@ -26,7 +26,7 @@ python3 tools/phone_status.py example-phone ./pbx-share --container example-pbx 
 
 ## 来电屏蔽与自动接听
 
-在 CN 来电分支中，将 SIP Call-ID 的 MD5 小写值设为 RID。确认串口的 web_pickup_key 与其一致。未屏蔽的来电先写 ring-RID 再写 caller-RID。屏蔽时只写号码。设置了规则时等待号码关联最多两秒，超时按仅网页接听处理，避免提前拨出。没有规则时保持原流程。在组装所有手机端目标之后、Dial 之前插入以下判断。请对应调整共享目录和上下文名称。
+在 CN 来电分支中，将 SIP Call-ID 的 MD5 小写值设为 RID。确认串口的 web_pickup_key 与其一致。未屏蔽的来电先写 ring-RID 再写 caller-RID。屏蔽时仍写入可识别的号码和已配置的线路尾号，跳过 ring-RID。设置了规则时等待号码关联最多两秒，超时按仅网页接听处理，避免提前拨出。没有规则时保持原流程。在组装所有手机端目标之后、Dial 之前插入以下判断。请对应调整共享目录和上下文名称。
 
 ```ini
  same => n,ExecIf($["${STAT(e,/recordings/filter-active)}"="1" & "${STAT(e,/recordings/ring-${RID})}"!="1"]?Set(TARGETS=Local/7${RID}@web-pickup/n))
