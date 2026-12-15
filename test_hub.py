@@ -19,7 +19,7 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
         self.h = Hub(t.name, False)
         self.addCleanup(self.h.db.close)
         self.c = self.h.cards["CN"]
-        self.c.settings.update(calls=True, notify=True, alert=True)
+        self.c.settings.update(calls=True, notify=True, phone_alert=True)
 
     def test_reader(self):
         src = "短信:CMD_END"
@@ -48,14 +48,35 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.h.check_phone(1))
         self.assertFalse(self.h.check_phone(120))
         self.assertTrue(self.h.check_phone(121))
-        self.h.save("sent", True)
+        self.h.save("phone_alert_sent", True)
         self.assertFalse(self.h.check_phone(300))
         path.write_text("online")
         self.assertFalse(self.h.check_phone(301))
-        self.assertFalse(self.h.read("sent"))
+        self.assertFalse(self.h.read("phone_alert_sent"))
         os.utime(path, (1, 1))
         self.h.check_phone(302)
         self.assertEqual(self.h.phone, "unknown")
+
+    def test_direct_sip_reminder_is_separate_from_legacy_and_modem(self):
+        self.h.save("CN", dict(calls=True, notify=True, alert=True, modem_alert=True))
+        self.h.save("sent", True)
+        restored = Hub(self.h.root, False)
+        self.addCleanup(restored.db.close)
+        cfg = restored.cards["CN"].settings
+        self.assertNotIn("alert", cfg)
+        self.assertFalse(cfg["phone_alert"])
+        self.assertTrue(cfg["modem_alert"])
+        (restored.bridge / "phone-status").write_text("offline")
+        self.assertFalse(restored.check_phone(100))
+        self.assertFalse(restored.check_phone(221))
+        cfg.update(phone_alert=True)
+        self.assertFalse(restored.check_phone(222))
+        self.assertTrue(restored.check_phone(342))
+        cfg.update(phone_alert=False)
+        self.assertFalse(restored.check_phone(343))
+        cfg.update(phone_alert=True)
+        self.assertFalse(restored.check_phone(344))
+        self.assertTrue(cfg["modem_alert"])
 
     def test_record(self):
         self.c.settings["record"] = True
@@ -110,6 +131,9 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
             self.h.stop_handset(1)
             send.assert_not_called()
             path.write_text(key)
+            self.h.stop_handset(1.5)
+            send.assert_not_called()
+            c.settings["linphone"] = True
             for t in (2, 2.2, 2.8, 3.6, 4.5):
                 self.h.stop_handset(t)
             self.assertEqual(send.call_count, 3)
@@ -127,6 +151,7 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
         path = self.h.bridge / "linphone-declined"
         pickup = self.h.bridge / ("pickup-" + key)
         c = self.c
+        c.settings["linphone"] = True
         c.start("ref", "10000", "in", "来电")
         c.event(dict(type="web_pickup_key", call_id="ref", recording_id=key))
         path.write_text(key)
@@ -177,6 +202,57 @@ class TestHub(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAPI(unittest.TestCase):
+    def test_linphone_is_cn_only_and_default_off(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            server, "Hub", lambda path, demo: Hub(tmp, True)
+        ), patch.object(server, "demo", True), TestClient(
+            server.app, headers={"X-SIM-Hub": "1"}
+        ) as client:
+
+            def config():
+                return client.get("/api/state").json()["cards"][0]["settings"]
+
+            cfg = config()
+            self.assertFalse(cfg["linphone"])
+            flag = server.hub.bridge / "linphone-enabled"
+            server.hub.voice = True
+            try:
+                cfg.update(calls=True, linphone=True)
+                url = "/api/settings/"
+                for unsupported in ("UK", "HK"):
+                    self.assertEqual(
+                        client.put(url + unsupported, json=cfg).status_code, 400
+                    )
+                client.put(url + "CN", json=cfg).raise_for_status()
+                self.assertTrue(config()["linphone"])
+                self.assertTrue(flag.exists())
+                self.assertFalse((flag.parent / "calls-disabled").exists())
+                old = {k: v for k, v in cfg.items() if k != "linphone"}
+                client.put(url + "CN", json=old).raise_for_status()
+                self.assertTrue(flag.exists())
+                server.hub.cards["CN"].call = {"state": "来电"}
+                self.assertEqual(
+                    client.put(url + "CN", json=dict(cfg, linphone=False)).status_code,
+                    409,
+                )
+                self.assertTrue(flag.exists())
+                server.hub.cards["CN"].call = None
+                client.put(url + "CN", json=dict(cfg, calls=False)).raise_for_status()
+                self.assertFalse(flag.exists())
+                self.assertTrue((flag.parent / "calls-disabled").exists())
+                client.put(url + "CN", json=cfg).raise_for_status()
+                self.assertTrue(flag.exists())
+                client.put(
+                    url + "CN", json=dict(cfg, linphone=False)
+                ).raise_for_status()
+                self.assertFalse(flag.exists())
+                self.assertFalse((flag.parent / "calls-disabled").exists())
+                self.assertFalse(config()["linphone"])
+                self.assertTrue(config()["calls"])
+                self.assertTrue(config()["modem_alert"])
+            finally:
+                server.hub.voice = None
+
     def test_api(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             server, "Hub", lambda path, demo: Hub(tmp, True)
@@ -291,7 +367,7 @@ class ModemWatch(unittest.TestCase):
             h = Hub(root, False)
             self.addCleanup(h.db.close)
             c = h.cards["CN"]
-            c.settings.update(calls=True, notify=True, alert=True)
+            c.settings.update(calls=True, notify=True, phone_alert=True)
             c.info.update(registered=True, sip_registered=False)
             c.activity = 0
             c.port = True
@@ -324,7 +400,9 @@ class ModemWatch(unittest.TestCase):
             h = Hub(root, False)
             self.addCleanup(h.db.close)
             c = h.cards["CN"]
-            c.settings.update(calls=True, notify=True, alert=False, modem_alert=True)
+            c.settings.update(
+                calls=True, notify=True, phone_alert=False, modem_alert=True
+            )
             c.info.update(registered=True, sip_registered=True)
             c.activity = 0
             c.port = True

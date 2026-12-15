@@ -8,6 +8,7 @@
 python3.14 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python tools/install_yakphone.py
 python -m unittest -v
 python -m unittest -v tools.test_sip_usb
 node test_pcm.mjs  # 可选，验证 44.1 / 48 kHz 音频处理
@@ -37,6 +38,24 @@ MODE=demo uvicorn server:app --host 127.0.0.1 --port 16288 --no-access-log
 
 串口 115200，命令和事件的帧格式见 hub.py 和 test_hub.py。默认关闭通话、自动接听、录音、自动飞行和推送。空闲飞行会影响接收短信、电话和 SIP，需手动恢复。定时短信从创建起按整天循环，可能产生费用。提交前持久化下一次时间，提交失败不重试。飞行或离线期间到期的任务恢复后最多补发一次。关键词按不区分大小写的子串匹配，只过滤短信通知，记录仍保存。
 
+## YakPhone 短信通知
+
+在 iPhone 上允许 YakPhone 通知，在「消息推送 → 自建推送」启用并导出配置。打开实机控制台「通知 → YakPhone 短信 → 绑定 iPhone」，粘贴 JSON、导入文件或分项填写同一台手机的 `alert_token` 和 `push_secret`。选择 CN、UK、HK 中要接收的线路，保存绑定。使用 App Store 正式版的 `production` 配置，来电用的 VoIP 令牌不适用于短信。请勿把导出文件放进项目目录或发送给他人。
+
+- 每条线路需同时打开「允许推送」和 YakPhone 开关。绑定时不发消息，之后只推送未屏蔽的新收短信。支持与 Bark 并用。隐藏正文同时隐藏发件人，精简模式截取前 100 个字符，其他模式使用发件人和短信原文。超长短信仅显示预览，完整内容在控制台查看。
+- 服务器直接向 Apple 推送加密消息，使用普通通知通道。无需更改 SIP、通话设置或模组固件。仅支持接收，不能从 YakPhone 回复运营商短信。管理绑定中的测试按钮会在确认后发送真实通知，Apple 接受请求不代表手机已显示。
+- 手机凭据由 `SESSION_SECRET` 派生的密钥加密保存，更换该密钥后需重新绑定。解绑不影响其他通知渠道。演示模式不接受绑定。镜像构建时会安装固定版本的 [YakPhone 推送组件](https://github.com/HaoQiUK/yakphone-push)，本地离线安装可向 `python tools/install_yakphone.py` 传入对应的 codeload 压缩包路径，安装前会校验 SHA-256。
+
+## CN 主号与和多号
+
+CN 线路识别号码开头的 `125831`。拨号、发送和定时短信时可点选副号或直接输入带前缀的号码。网页回拨、回复和会话分组保留原始地址，来电显示与短信列表展示去掉前缀的对方号码。超出发送长度限制的服务号仍可查看。实际外显号码由运营商和已开通的业务决定。
+
+在实机环境变量 `CN_MAIN_SUFFIX` 和 `CN_SUB_SUFFIX` 中分别填入主副号末四位，保留开头的零。不填写时显示 CN 和 CN · 副号。自定义通知模板可用 `【{{line}}】{{name}}` 显示线路，`{{from}}` 为对方号码。尾号只用于显示，不参与拨号。按对方号码屏蔽来电会覆盖两条线路，带前缀的号码规则只匹配副号。详见 [电话服务器接入](VOICE.md#和多号来电显示)。
+
+## 手机通话
+
+手机的 SIP 直连分机和 Linphone 转接各自独立。「设置 → 通话 → Linphone」只适用于 CN，默认关闭。打开时同时允许向 Linphone 转接来电和使用专用分机外呼。关闭后保留账号配置，手机直连和网页通话继续可用。关闭后如手机直连分机暂不可达，可在网页接听。屏蔽规则始终优先。电话服务器须配套安装 [Linphone 路由](VOICE.md#linphone-开关)。
+
 ## 4G 设备管理
 
 可按卡混合使用串口与蜂窝管理。以 CN 为例，模组主动连接 `wss://<服务器域名>/device/v1/CN`，反代须保留 WebSocket Upgrade。服务器配置 `DEVICE_KEY_CN`（用 `openssl rand -hex 32` 单独生成）和 `SIM_SHA256_CN`（ICCID 原始字符串的 SHA-256，输入不带换行，两项都用小写十六进制）。保留 PORT_CN 和对应串口映射才能从网页切回 USB。每张卡分别配置密钥、SIM 绑定和串口。不要将设备路径重定向到网页登录页，控制台仍走 OIDC。
@@ -60,7 +79,7 @@ MODE=demo uvicorn server:app --host 127.0.0.1 --port 16288 --no-access-log
 
 CN 支持浏览器麦克风和扬声器双向通话，依赖已配置的外部 Asterisk、模组固件、HTTPS 与 WebSocket。网页支持实时接听、拨号、挂断和 WAV 回放。UK 为串口信令模式，默认关闭通话。详见 [语音部署](VOICE.md)。通话开关限制网页操作并对模组通话事件下发挂断，无法取代 PBX 侧的外呼权限控制。
 
-启用网页通话时，将专用桥接目录可读写挂载到 data/live/bridge。外部服务需每 15 秒原子更新 phone-status 文件，内容为 online、offline 或 unknown。超过 50 秒视为未知。开启 CN 通话、Bark 和 SIP 提醒后，连续离线 120 秒触发，恢复在线后重置。可达性按账号判断，无法保证 iOS 响铃。外部 PBX 应在手机端挂断时把唯一的本次通话 ID 写入 phone-ended。保护逻辑只匹配当前 CN SIP 外呼，要求模组上报同一 ID。
+启用网页通话时，将专用桥接目录可读写挂载到 data/live/bridge。外部服务需每 15 秒原子更新 phone-status 文件，内容为 online、offline 或 unknown。超过 50 秒视为未知。在「通知」中分别设置手机 SIP 和模组 SIP 的离线提醒。两项均需开启 CN 通话和允许推送，连续离线 120 秒后通过已启用的通知渠道提醒。手机提醒默认关闭，旧客户端的提醒设置不会自动启用。手机状态只描述直连分机，无法判断 iOS 是否响铃、YakPhone 短信收件或 Linphone 是否在线。外部 PBX 应在手机端挂断时把唯一的本次通话 ID 写入 phone-ended。保护逻辑只匹配当前 CN SIP 外呼，要求模组上报同一 ID。
 
 ## 离线导入
 

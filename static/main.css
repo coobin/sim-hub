@@ -606,6 +606,31 @@ audio {
 .pad form {
   margin-top: 18px;
 }
+.line-choice:not([hidden]) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 4px;
+  gap: 4px;
+  border-radius: 12px;
+  background: #f1f5f7;
+}
+.line-choice button {
+  color: var(--muted);
+  border: none;
+  font-size: 14px;
+  background: transparent;
+}
+.line-choice [aria-pressed="true"] {
+  background: white;
+  color: var(--accent);
+  box-shadow: 0 1px 4px #1222331c;
+}
+.live .tag, #thread .tag {
+  white-space: nowrap;
+}
+#thread strong, #records strong {
+  overflow-wrap: anywhere;
+}
 .keys {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -881,4 +906,66 @@ audio {
 @media (max-width: 540px) {
   .grid:has(.link-mode) { grid-template-columns: 1.2fr repeat(3,minmax(0,1fr)); font-size: 12px; }
   .grid .link-mode { font-size: 13px; padding-inline: 1px; }
+}
+
+.yak-phone {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 46px;
+  flex: none;
+  background: var(--soft);
+  color: var(--accent);
+  border-radius: 12px;
+}
+.yak-phone svg { width: 23px; height: 23px; }
+.yak-panel h2 { margin-bottom: 2px; }
+.yak-panel .grow { min-width: 0; }
+.yak-lines {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 12px;
+  gap: 9px;
+}
+.yak-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 13px;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.yak-line:has(:checked) {
+  background: color-mix(in srgb, var(--tone) 35%, white);
+  border-color: color-mix(in srgb, var(--color) 25%, white);
+}
+.yak-line small { width: 100%; font-size: 12px; }
+.yak-guide {
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--bg);
+  color: #455568;
+}
+.yak-method { margin-top: -10px; }
+.yak-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  overflow: hidden;
+  font-size: 13px;
+}
+.yak-file:focus-within { outline: 2px solid var(--accent); }
+#yakFile { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+@media (max-width: 520px) {
+  .yak-panel .row { align-items: flex-start; }
+  .yak-panel .row button { padding: 8px; }
+  .yak-phone { display: none; }
+  .yak-lines { gap: 5px; }
+  .yak-line { padding: 9px 6px; gap: 4px; }
+  .yak-line .tag { padding: 3px 5px; }
+  #popup input[type=password] { font-size: 16px; }
 }

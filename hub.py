@@ -19,6 +19,8 @@ from pathlib import Path
 import httpx
 import serial
 import channels
+import lines
+from yakphone import YakPhone
 
 log = logging.getLogger("uvicorn.error")
 CARDS = ("CN", "UK", "HK")
@@ -61,13 +63,17 @@ def number_forms(card, number):
     if not re.fullmatch(r"\+?[0-9]+", raw):
         return set()
     code = {"CN": "86", "UK": "44", "HK": "852"}[card]
-    forms = {raw}
-    for prefix in ("+" + code, "00" + code):
-        if raw.startswith(prefix):
-            forms.add(("0" if card == "UK" else "") + raw[len(prefix) :])
-    if raw.isdigit() and not raw.startswith("00"):
-        local = raw[1:] if card == "UK" and raw.startswith("0") else raw
-        forms.update(("+" + code + local, "00" + code + local))
+    # Keep the original for secondary-only rules, and strip the selector once
+    # for rules matching the caller regardless of which line they dialed.
+    _, peer = lines.split_peer(card, raw)
+    forms = {raw, peer}
+    for number in tuple(forms):
+        for prefix in ("+" + code, "00" + code):
+            if number.startswith(prefix):
+                forms.add(("0" if card == "UK" else "") + number[len(prefix) :])
+        if number.isdigit() and not number.startswith("00"):
+            local = number[1:] if card == "UK" and number.startswith("0") else number
+            forms.update(("+" + code + local, "00" + code + local))
     return forms
 
 
@@ -115,6 +121,7 @@ class Hub:
                     )
         self.db.row_factory = sqlite3.Row
         self.cards = {name: Card(self, name) for name in CARDS}
+        self.yakphone = YakPhone(self)
         self.queue = asyncio.Queue(200)
         self.bridge = self.root / "bridge"
         self.bridge.mkdir(exist_ok=True)
@@ -139,15 +146,21 @@ class Hub:
             "INSERT OR REPLACE INTO settings VALUES (?,?)", (k, json.dumps(v))
         )
 
-    def note(self, card, subject, text):
+    def note(self, card, subject, text, *, sms=None):
         cfg = self.cards[card].settings
         if not cfg["notify"] or self.demo:
             return
         kind = {"新短信": "sms", "来电": "call", "飞行模式": "flymode"}.get(subject)
         fmt = cfg.get("formats", {}).get(kind, {})
+        sender, sep, content = text.partition("\n")
+        secondary = False
+        if kind in ("call", "sms"):
+            secondary, sender = lines.split_peer(card, sender)
+            text = sender + sep + content
+        line = lines.label(card, secondary)
         if fmt.get("mode") == "custom" and not cfg["private"]:
-            sender, _, content = text.partition("\n")
             fields = {
+                "line": line,
                 "from": sender,
                 "content": content,
                 "name": subject,
@@ -156,19 +169,26 @@ class Hub:
 
             def render(template):
                 return re.sub(
-                    r"{{(from|content|timestamp|name)}}",
+                    r"{{(from|content|timestamp|name|line)}}",
                     lambda m: fields[m[1]],
                     template,
                 )
 
-            subject = render(fmt.get("title") or subject)
+            template = fmt.get("title") or subject
+            # Older CN templates contain a literal primary line suffix.
+            if card == "CN" and (secondary or lines.suffix(False)):
+                template = re.sub(r"^【CN\s*·\s*[0-9]{4}】", "【{{line}}】", template)
+            subject = render(template)
             text = render(fmt.get("body") or text)
         if fmt.get("mode") == "compact":
             text = text.replace("\n", " ")[:100]
         if cfg["private"] or fmt.get("mode") == "private":
             text = "请打开 SIM Hub 查看详情"
+        if kind in ("call", "sms") and line != card and line not in subject:
+            subject = f"【{line}】" + subject.removeprefix(f"【{card}】")
         try:
-            self.queue.put_nowait((card, subject, text))
+            yak = self.yakphone.prepare(card, *sms) if sms is not None else None
+            self.queue.put_nowait((card, subject, text, yak))
         except asyncio.QueueFull:
             self.delivery = "推送队列已满"
 
@@ -202,18 +222,18 @@ class Hub:
 
     async def deliver(self):
         while True:
-            card, title, text = await self.queue.get()
-            await self.dispatch(card, title, text)
+            delivery = await self.queue.get()
+            await self.dispatch(*delivery)
 
-    async def dispatch(self, card, title, text):
+    async def dispatch(self, card, title, text, yak=None):
         active = [kind for kind, on in channels.available(self, card).items() if on]
-        results = await asyncio.gather(
-            *(channels.deliver(self, card, k, title, text) for k in active),
-            return_exceptions=True,
-        )
+        jobs = [channels.deliver(self, card, k, title, text) for k in active]
+        if yak is not None:
+            jobs.append(self.yakphone.deliver(card, yak))
+        results = await asyncio.gather(*jobs, return_exceptions=True)
         self.delivery = (
-            f"{card} · {sum(x is True for x in results)}/{len(active)} 个渠道成功"
-            if active
+            f"{card} · {sum(x is True for x in results)}/{len(jobs)} 个渠道成功"
+            if jobs
             else "尚未启用渠道"
         )
 
@@ -234,18 +254,21 @@ class Hub:
     def check_phone(self, now):
         self.phone = self.contact("phone-status")
         cfg = self.cards["CN"].settings
-        if self.phone == "online":
-            if self.read("sent"):
-                self.save("sent", False)
+        active = all(cfg[k] for k in ("calls", "notify", "phone_alert"))
+        if not active or self.phone == "online":
+            if self.read("phone_alert_sent"):
+                self.save("phone_alert_sent", False)
             self.retry = 0
-        if self.phone != "offline" or not all(
-            cfg[k] for k in ("calls", "notify", "alert")
-        ):
+        if self.phone != "offline" or not active:
             self.offline = None
             return False
         if self.offline is None:
             self.offline = now
-        return now - self.offline >= 120 and now >= self.retry and not self.read("sent")
+        return (
+            now - self.offline >= 120
+            and now >= self.retry
+            and not self.read("phone_alert_sent")
+        )
 
     def fire(self, item):
         c = self.cards[item["card"]]
@@ -453,10 +476,11 @@ class Hub:
                 self.retry = now + 300
                 if await self.dispatch(
                     "CN",
-                    "afone 离线提醒",
-                    "直连分机已连续离线两分钟，不代表 Linphone 离线。",
+                    "手机 SIP 暂不可达",
+                    "手机直连分机已连续 2 分钟不可达。请检查手机的 SIP 注册和网络。"
+                    "此提醒仅监测直连分机，与短信推送无关。",
                 ):
-                    self.save("sent", True)
+                    self.save("phone_alert_sent", True)
             await asyncio.sleep(5)
 
     def linphone_declined(self, call):
@@ -464,7 +488,8 @@ class Hub:
         # meantime. Check again before every attempt, including retries.
         key = call.get("pickup")
         if (
-            call["state"] != "来电"
+            not self.cards["CN"].settings["linphone"]
+            or call["state"] != "来电"
             or call.get("answered")
             or call["quiet"]
             or not key
@@ -554,9 +579,12 @@ class Card:
             record=False,
             notify=False,
             private=True,
-            alert=False,
+            phone_alert=False,
+            linphone=False,
         )
         self.settings.update(hub.read(name, {}))
+        # A previous client-specific warning is not an opt-in to direct SIP alerts.
+        self.settings.pop("alert", None)
         self.settings.setdefault("modem_alert", name == "CN")
 
     def add(self, kind, peer, body, state, ref, hidden=False):
@@ -763,6 +791,7 @@ class Card:
         self.call = dict(
             id=ref,
             peer=peer,
+            **lines.describe(self.name, peer),
             origin=origin,
             state=state,
             quiet=quiet,
@@ -822,9 +851,15 @@ class Card:
                     and self.settings["calls"]
                 ):
                     atomic(self.hub.bridge / ("ring-" + key), "1")
-                if re.fullmatch(r"[+]?[0-9]{3,16}", self.call["peer"]):
-
-                    atomic(self.hub.bridge / ("caller-" + key), self.call["peer"])
+                caller = self.call["display_peer"]
+                if re.fullmatch(r"[+]?[0-9]{3,15}", caller):
+                    line = (
+                        lines.suffix(self.call["secondary"]) if self.name == "CN" else ""
+                    )
+                    if line:
+                        atomic(self.hub.bridge / ("line-" + key), line)
+                    # The PBX waits on caller-*, so publish it last.
+                    atomic(self.hub.bridge / ("caller-" + key), caller)
         if kind == "status_response":
             mobile = data.get("mobile") or {}
             if self.pin:
@@ -907,7 +942,7 @@ class Card:
                 muted,
             )
             if not muted:
-                self.hub.note(self.name, "新短信", peer + "\n" + text)
+                self.hub.note(self.name, "新短信", peer + "\n" + text, sms=(peer, text))
             if eid:
                 self.send("event_ack", eid=eid)
         elif kind == "sms_send_result":
@@ -964,7 +999,7 @@ class Card:
                     (int(time.time()), ref, self.name),
                 )
                 if self.call.get("pickup"):
-                    for prefix in ("ring-", "caller-", "pickup-"):
+                    for prefix in ("ring-", "caller-", "line-", "pickup-"):
                         (self.hub.bridge / (prefix + self.call["pickup"])).unlink(
                             missing_ok=True
                         )

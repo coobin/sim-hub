@@ -16,7 +16,7 @@
 python3 tools/phone_status.py example-phone ./pbx-share --container example-pbx --modem 601
 ```
 
-用 --modem 601 让采集程序同时写入 modem-status。页面分开显示 afone 分机与模组 601 的可达性，两项离线提醒可分别关闭。任一侧明确报告模组掉线持续两分钟后，启用模组提醒和 Bark 的 CN 线路会尝试通知。手机号的 Linphone 官方账号状态不能由这个本地分机推断。
+用 --modem 601 让采集程序同时写入 modem-status。页面分别显示手机 SIP 直连分机与模组 601 的可达性，两项离线提醒分别设置。手机提醒默认关闭，只对直连分机连续两分钟不可达告警，iOS 后台暂停注册也可能触发。官方 Linphone 账号和 YakPhone 短信通知的状态无法由手机分机推断。模组或服务器任一侧明确报告模组掉线持续两分钟时，已启用提醒的 CN 线路会尝试通知。
 
 设置 `CN_SIP_RECOVERY=1` 启用 CN 自动恢复。只在模组仍驻网、明确报告未注册、没有通话或待确认短信、近期没有操作且未来一分钟内无定时发送任务时尝试。重置期间线路会短暂中断。采集结果超过 50 秒视为未知。
 
@@ -34,6 +34,27 @@ python3 tools/phone_status.py example-phone ./pbx-share --container example-pbx 
 ```
 
 网页分支先检查 pickup-RID 再决定是否自动接听。仅在同时存在 ring-RID 和 auto-delay 时允许自动接听，延迟秒数取自 auto-delay，每声按五秒计算。手动接听优先。自动接听后可保持线路并录音，直至对端或网页挂断。关闭自动接听时不创建 auto-delay。接入前可用隔离的 Local 通道把 TARGETS 输出到测试变量，分别验证无规则、有规则未匹配、匹配三种情况。
+
+## 和多号来电显示
+
+控制台按原始号码识别 CN 和多号前缀。写入 `caller-RID` 前先移除一次前缀，再校验对方号码。配置了线路尾号时会先写 `line-RID`。在 `bridge-caller` 成功读取并校验号码、设置 `CALLERID(num)` 与 `CALLERID(name)` 后调用 [来显处理器](pbx/incoming.conf) 中的 `Gosub(hub-line-name,s,1)`。它只在显示名中追加线路尾号，不改变主叫号码。若其他分支会重新设置来显，使用继承变量传递该显示名。匿名或格式无效时继续使用原有匿名分支。
+
+从手机 SIP 客户端使用和多号外呼时，手动拨 `125831` 加目标号码。不要在路由、签名或模组拨号前删去前缀。手机系统的通讯录可能覆盖 SIP 显示名，按收到的纯号码直接回拨时需自行添加前缀。
+
+## Linphone 开关
+
+安装 [linphone.conf](pbx/linphone.conf) 为 `hub-linphone.conf`，在 `extensions.conf` 顶层加入 `#include hub-linphone.conf`。应用通过共享目录的 `linphone-enabled` 标记允许转接，只有 CN 通话与 Linphone 两个开关都打开时才写入。关闭后标记消失，无需重新加载拨号计划。请先配置 `AUDIO_SOCKET=1` 和共享目录。切换时保持当前通话空闲。
+
+- 在受信任的模组来电上下文中按上文取得 RID，设置 `__HUB_RING_ID`，并用实际直连分机名读取 HANDSET。以下子程序统一处理网页、手机、Linphone 与屏蔽规则，替换原有 TARGETS 和重复的屏蔽判断。
+- 在 Linphone 的 Local 分支和任何转接测试分机执行 Dial 前加 `Gosub(hub-require-linphone,s,1)`。保留原有的号码透传、录音和拒接处理器。
+- 专用外呼分机使用新文件的 `linphone-outgoing` 上下文，删除旧同名上下文，不要直接包含 `hub-handset`。此分机仍可注册，关闭时不允许拨号。开启时仍由 `hub-handset` 限制号码。手机直连分机保留原有独立的上下文。
+
+```ini
+ same => n,Set(__HUB_RING_ID=${RID})
+ same => n,Set(HANDSET=${PJSIP_DIAL_CONTACTS(example-phone)})
+ same => n,Gosub(hub-cn-targets,s,1)
+ same => n,Dial(${TARGETS},60)
+```
 
 ## Linphone 拒接来电
 

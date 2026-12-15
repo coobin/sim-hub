@@ -20,7 +20,9 @@ const btn = (act, label, i = "", value = "", cls = "", title = label) =>
   `<button type="button" class="${cls}" data-act="${act}" data-value="${esc(value)}" title="${esc(title)}" aria-label="${esc(title)}">${icon(i)}${esc(label)}</button>`;
 const tool = (act, title, i, val) => btn(act, "", i, val, "flat", title);
 const empty = (msg) => `<div class="empty">${icon("inbox")}${msg}</div>`;
-const tag = (k) => `<b class="tag ${esc(k)}">${esc(k)}</b>`;
+const tag = (k, label = k) => `<b class="tag ${esc(k)}">${esc(label)}</b>`;
+const contact = (r) => r.display_peer ?? r.peer ?? r.number ?? "";
+const lineTag = (r) => tag(r.card, r.line || r.card);
 const head = (title, action = "") =>
   `<div class="row split"><h2>${title}</h2>${action}</div>`;
 const time = (s, full = false) => {
@@ -61,10 +63,13 @@ let latest,
   route = "",
   stamp = "",
   filter = {},
+  jump,
   thread,
   offset = 0,
   threadOffset = 0,
-  serial = 0,
+  listRequest,
+  chatRequest,
+  searchTimer,
   items = [],
   messages = [],
   timer,
@@ -81,9 +86,15 @@ function toast(msg) {
   el.hidden = false;
   timer = setTimeout(() => (el.hidden = true), 3600);
 }
-async function api(path, body, method = body === undefined ? "GET" : "POST") {
+async function api(
+  path,
+  body,
+  method = body === undefined ? "GET" : "POST",
+  signal,
+) {
   const r = await fetch("/api/" + path, {
     method,
+    signal,
     headers: { "X-SIM-Hub": "1", "Content-Type": "application/json" },
     body: JSON.stringify(body),
     cache: "no-store",
@@ -127,7 +138,7 @@ function calls() {
     el.id = "callNotice";
     el.className = "row";
     el.append(
-      document.createTextNode(incoming.name + " · 来电 " + incoming.call.peer),
+      document.createTextNode((incoming.call.line || incoming.name) + " · 来电 " + contact(incoming.call)),
     );
     el.insertAdjacentHTML("beforeend", btn("close", "查看来电", "phone"));
     $("#popup").prepend(el);
@@ -139,7 +150,7 @@ function calls() {
       .filter((c) => c.call)
       .map(
         ({ name: k, call: a }) =>
-          `<section class="live row">${tag(k)}<div class="grow"><b>${esc(a.peer) || "未知号码"} · ${esc(a.state)}</b>${a.quiet ? "<small>已屏蔽 · 仅网页</small>" : ""}</div>${a.state === "来电" ? btn("answer", "接听", "phone", k, "primary") : ""}${btn("hangup", "挂断", "phone-off", k, "danger")}</section>`,
+          `<section class="live row">${tag(k, a.line || k)}<div class="grow"><b>${esc(contact(a)) || "未知号码"} · ${esc(a.state)}</b>${a.quiet ? "<small>已屏蔽 · 仅网页</small>" : ""}</div>${a.state === "来电" ? btn("answer", "接听", "phone", k, "primary") : ""}${btn("hangup", "挂断", "phone-off", k, "danger")}</section>`,
       )
       .join(""),
   );
@@ -169,7 +180,6 @@ async function refresh(force = false) {
           ? "本地演示 · 数据模拟"
           : btn("logout", "退出登录", "log-out"),
       );
-      navigate();
     }
     calls();
     const key = JSON.stringify([
@@ -188,12 +198,10 @@ async function refresh(force = false) {
       latest.words,
       latest.blocked,
     ]);
-    if (
-      force ||
-      stamp !== key ||
-      ["home", "devices", "notify"].includes(route)
-    ) {
-      stamp = key;
+    const changed = stamp !== key;
+    stamp = key;
+    if (!old) navigate();
+    else if (force || changed || ["home", "devices", "notify"].includes(route)) {
       render();
     }
   } catch (e) {
@@ -228,10 +236,15 @@ function navigate() {
       .join(""),
   );
   filter = { card: "", q: "", filtered: false };
-  thread = null;
+  thread = route === "sms" ? jump : null;
+  if (jump && route === "calls") filter.q = jump.peer;
+  jump = null;
   offset = threadOffset = 0;
-  serial++;
-  stamp = "";
+  clearTimeout(searchTimer);
+  listRequest?.abort();
+  chatRequest?.abort();
+  items = [];
+  messages = [];
   $("#page")._html = null;
   $("#page").replaceChildren();
   render();
@@ -240,7 +253,8 @@ function navigate() {
 function render() {
   if (["sms", "calls"].includes(route)) {
     if (!$("#records")) buildRecords();
-    loadRecords().catch((e) => toast(e.message));
+    loadRecords();
+    if (route === "sms") showThread();
     return;
   }
   set("#page", { home, devices, tasks, rules, notify, settings }[route]());
@@ -251,6 +265,9 @@ const towers = {
   HK: "M0 88h13V63h8v25h6V51h10v37h5V38l16-12v62h7V57h10v31h8V19l14 13v56h6V49h8v39h9V35q8-32 16 0v53h7V55h10v33h8 M83 19V9m7 16V11m-7 22 14 15-14 15 14 15m0-45-14 15 14 15-14 15m41-46v51m7-51v51M45 42h9m-9 6h9m-9 6h9m-9 6h9",
 };
 function home() {
+  const cn = card("CN")?.settings;
+  const linphone = cn?.linphone && cn.calls;
+  const webFallback = cn?.calls && !linphone && latest.phone === "offline" && latest.voice;
   const count = (types) =>
     latest.stats.reduce((n, r) => n + (types.includes(r.kind) ? r.n : 0), 0);
   const line = (i, t, v) =>
@@ -272,12 +289,16 @@ function home() {
       .slice(0, 8)
       .map((r) => {
         let sms = ["收到", "发出"].includes(r.kind);
-        return `<button data-act="open" data-value="${r.id}" class="entry"><span class="bubble ${sms ? "" : "violet"}">${icon(sms ? "message-square" : r.kind === "呼出" ? "phone-outgoing" : "phone-incoming")}</span><span class="grow"><strong>${esc(r.peer) || "未知号码"} ${tag(r.card)}</strong><small class="clip">${r.hidden ? "已屏蔽 · " : ""}${sms ? esc(r.body) : esc(r.kind + " · " + r.state)}</small></span><time>${time(r.moment)}</time></button>`;
+        return `<button data-act="open" data-value="${r.id}" class="entry"><span class="bubble ${sms ? "" : "violet"}">${icon(sms ? "message-square" : r.kind === "呼出" ? "phone-outgoing" : "phone-incoming")}</span><span class="grow"><strong>${esc(contact(r)) || "未知号码"} ${lineTag(r)}</strong><small class="clip">${r.hidden ? "已屏蔽 · " : ""}${sms ? esc(r.body) : esc(r.kind + " · " + r.state)}</small></span><time>${time(r.moment)}</time></button>`;
       })
       .join("") || empty("还没有通信记录")
   }</div></section>
 <div class="stack"><section>${head("语音连接", '<a href="#devices">设备 ' + icon("chevron-right") + "</a>")}
-${line("radio-tower", "CN 模组 SIP", sip(latest.pbx_modem))}${line("smartphone", "afone", sip(latest.phone))}${line("headphones", "网页语音", dot(latest.voice ? "可用" : "未启用", latest.voice))}<small>Linphone 独立转接，在线状态未知</small></section>
+${line("radio-tower", "CN 模组 SIP", sip(latest.pbx_modem))}
+${line("smartphone", "手机 SIP 直连", dot({ online: "可达", offline: "暂不可达" }[latest.phone] || "未知", latest.phone === "online"))}
+${linphone ? line("phone-incoming", "Linphone 转接", dot("已开启", true)) : ""}
+${line("headphones", "网页语音", dot(latest.voice ? "可用" : "未启用", latest.voice))}
+<small>${webFallback ? "手机 SIP 暂不可达，有来电时可在网页接听。" : "直连状态只反映手机 SIP 分机能否响应，与 YakPhone 短信推送无关。"}</small></section>
 <section>${head("通信统计")}${line("mail", "短信", count(["收到", "发出"]))}${line("phone", "通话", count(["呼入", "呼出"]))}${line(
     "shield-ban",
     "已屏蔽",
@@ -292,11 +313,12 @@ function buildRecords() {
     `<div class="row wrap toolbar"><label class="search row">${icon("search")}<input id="search" type="search" placeholder="${sms ? "搜索号码或短信内容" : "搜索号码"}"></label><select aria-label="线路" id="line"><option value="">全部线路</option><option>CN</option><option>UK</option>${sms ? "<option>HK</option>" : ""}</select><label class="row"><input type="checkbox" id="filtered">仅已屏蔽</label><span class="grow"></span>${sms ? btn("compose", "写短信", "plus", "", "primary") + tool("clear", "清空当前卡短信", "trash-2") : ""}</div>
 <div id="split" class="${sms ? "inbox" : "columns reverse"}">${sms ? "" : dialpad()}<section id="records"></section>${sms ? '<section id="thread"></section>' : ""}</div>`,
   );
-  let debounce;
+  if (!sms) updateLineChoice($("#dialform"));
+  $("#search").value = filter.q;
   $("#search").oninput = (e) => {
     filter.q = e.target.value.trim();
-    clearTimeout(debounce);
-    debounce = setTimeout(search, 260);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(search, 260);
   };
   $("#line").onchange = (e) => {
     filter.card = e.target.value;
@@ -308,8 +330,10 @@ function buildRecords() {
   };
 }
 function search() {
+  clearTimeout(searchTimer);
   thread = null;
   threadOffset = offset = 0;
+  items = [];
   render();
 }
 function dialpad() {
@@ -321,7 +345,7 @@ function dialpad() {
     )
     .join(
       "",
-    )}</select><div class="row"><input name="number" type="tel" id="digits" required maxlength="19" placeholder="输入号码">${tool("erase", "退格", "delete")}</div><div class="keys">${"123456789+0"
+    )}</select>${lineChoice()}<div class="row"><input name="number" type="tel" id="digits" required pattern="[+]?[0-9]{3,18}" placeholder="输入号码">${tool("erase", "退格", "delete")}</div><div class="keys">${"123456789+0"
     .split("")
     .map((k) => btn("digit", k, "", k))
     .join(
@@ -332,63 +356,131 @@ const pager = (p, more, prefix = "") =>
   !more && !p
     ? ""
     : `<div class="row pages">${p ? btn(prefix + "prev", "较新", "chevron-left") : ""}${more ? btn(prefix + "next", "更早", "chevron-right") : ""}</div>`;
-async function loadRecords() {
-  const ticket = ++serial,
-    sms = route === "sms";
-  const data = await api(
-    "records?" + new URLSearchParams({ kind: route, offset, ...filter }),
+// List and conversation have separate lifetimes. A click must never wait for the list.
+function requestRecords(params, onData, onError) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  api("records?" + new URLSearchParams(params), undefined, "GET", signal)
+    .then((data) => {
+      if (!signal.aborted) onData(data);
+    })
+    .catch((error) => {
+      if (!signal.aborted) {
+        onError();
+        toast(error.message);
+      }
+    });
+  return controller;
+}
+function loadRecords() {
+  listRequest?.abort();
+  if (!items.length) set("#records", empty("正在加载…"));
+  listRequest = requestRecords(
+    { kind: route, offset, ...filter },
+    renderRecords,
+    () => {
+      if (!items.length) set("#records", empty("加载失败，请刷新重试"));
+    },
   );
-  if (ticket !== serial) return;
+}
+function renderRecords(data) {
   items = data.items;
-  if (!sms) {
+  if (route === "calls") {
     set(
       "#records",
       head("通话记录") +
         (items
           .map(
             (r) =>
-              `<article><div class="row wrap">${icon(r.kind === "呼出" ? "phone-outgoing" : r.state.startsWith("未接") ? "phone-missed" : "phone-incoming")}<div class="grow"><strong>${esc(r.peer) || "未知号码"}</strong> ${tag(r.card)}<small>${time(r.moment, true)} · ${esc(r.kind)} · ${r.hidden ? "已屏蔽 · " : ""}${esc(r.state)} ${r.duration ? duration(r.duration) : ""}</small></div><div class="row mini">${btn("redial", "回拨", "phone", r.id)}${latest.blocked.includes(r.peer) ? btn("unblock", "取消屏蔽", "shield-off", r.peer) : btn("block", "屏蔽", "ban", r.id)}${tool("delete", "删除通话记录", "trash-2", r.id)}</div></div>${r.audio ? `<div class="row player"><audio controls preload="none" src="/api/audio/${r.id}"></audio><a download="${r.card}-${r.id}.wav" href="/api/audio/${r.id}" aria-label="下载录音">${icon("download")}</a></div>` : ""}</article>`,
+              `<article><div class="row wrap">${icon(r.kind === "呼出" ? "phone-outgoing" : r.state.startsWith("未接") ? "phone-missed" : "phone-incoming")}<div class="grow"><strong>${esc(contact(r)) || "未知号码"}</strong> ${lineTag(r)}<small>${time(r.moment, true)} · ${esc(r.kind)} · ${r.hidden ? "已屏蔽 · " : ""}${esc(r.state)} ${r.duration ? duration(r.duration) : ""}</small></div><div class="row mini">${btn("redial", "回拨", "phone", r.id)}${latest.blocked.includes(r.peer) ? btn("unblock", "取消屏蔽", "shield-off", r.peer) : btn("block", "屏蔽", "ban", r.id)}${tool("delete", "删除通话记录", "trash-2", r.id)}</div></div>${r.audio ? `<div class="row player"><audio controls preload="none" src="/api/audio/${r.id}"></audio><a download="${r.card}-${r.id}.wav" href="/api/audio/${r.id}" aria-label="下载录音">${icon("download")}</a></div>` : ""}</article>`,
           )
           .join("") || empty("没有匹配的通话")) +
         pager(offset, data.more),
     );
     return;
   }
-  const selected = (r) =>
-    thread && r.peer === thread.peer && r.card === thread.card;
-  $("#split").classList.toggle("chosen", !!thread);
   set(
     "#records",
     (items
       .map(
         (r) =>
-          `<button class="entry ${selected(r) ? "selected" : ""}" data-act="thread" data-value="${r.id}"><span class="grow"><strong>${esc(r.peer) || "未知号码"} ${tag(r.card)}</strong><small class="clip">${r.hidden ? "已屏蔽 · " : ""}${esc(r.body)}</small></span><time>${time(r.moment)}<small>${r.total} 条</small></time></button>`,
+          `<button class="entry" data-act="thread" data-value="${r.id}"><span class="grow"><strong>${esc(contact(r)) || "未知号码"} ${lineTag(r)}</strong><small class="clip">${r.hidden ? "已屏蔽 · " : ""}${esc(r.body)}</small></span><time>${time(r.moment)}<small>${r.total} 条</small></time></button>`,
       )
       .join("") || empty("没有匹配的短信")) + pager(offset, data.more),
   );
+  markThread();
+}
+const sameThread = (r) => r.card === thread.card && r.peer === thread.peer;
+function markThread() {
+  const active = thread && items.find(sameThread);
+  const prev = $("#records .selected");
+  const next = active && $(`#records .entry[data-value="${active.id}"]`);
+  if (prev === next) return;
+  prev?.classList.remove("selected");
+  prev?.removeAttribute("aria-current");
+  next?.classList.add("selected");
+  next?.setAttribute("aria-current", "true");
+}
+function showThread() {
+  chatRequest?.abort();
+  markThread();
+  $("#split").classList.toggle("chosen", !!thread);
   if (!thread) {
+    messages = [];
     set("#thread", empty("选择会话查看短信"));
     return;
   }
   const { card: k, peer } = thread;
-  const data2 = await api(
-    "records?" +
-      new URLSearchParams({ kind: "sms", card: k, peer, offset: threadOffset }),
-  );
-  if (ticket !== serial) return;
-  messages = data2.items.reverse();
-  if (!$("#chat") || $("#thread")._key !== k + peer) {
+  const opened = !$("#chat") || $("#thread")._key !== k + peer;
+  if (opened) {
     $("#thread")._key = k + peer;
     set(
       "#thread",
-      `<div class="row">${tool("back", "返回会话列表", "arrow-left")}${tag(k)}<strong class="grow">${esc(peer)}</strong>${tool("removeThread", "删除会话", "trash-2")}</div><div id="chat"></div><form id="reply" class="row"><textarea name="text" required maxlength="500" rows="2" placeholder="用 ${k} 回复"></textarea><button class="primary">${icon("send")}发送</button></form>`,
+      `<div class="row">${tool("back", "返回会话列表", "arrow-left")}${lineTag(thread)}<strong class="grow">${esc(contact(thread))}</strong>${tool("removeThread", "删除会话", "trash-2")}</div><div id="chat"></div><form id="reply" class="row"><textarea name="text" required maxlength="500" rows="2" placeholder="用 ${esc(thread.line || k)} 回复"></textarea><button class="primary">${icon("send")}发送</button></form>`,
     );
   }
+  if (opened && thread.secondary && !/^[0-9]{3,18}$/.test(peer)) {
+    const info = document.createElement("small");
+    info.textContent = "此服务号码加上和多号前缀后超过发送长度限制，仅可查看。";
+    $("#reply").replaceWith(info);
+  }
+  const chat = $("#chat");
+  if (opened) {
+    // A filtered count only covers matches. Fetch the whole conversation in that case.
+    if (thread.total === 1 && !filter.q && !filter.filtered) {
+      renderMessages([thread], false);
+      return;
+    }
+    const recent = latest.history.filter(
+      (m) => ["收到", "发出"].includes(m.kind) && sameThread(m),
+    );
+    const known = recent.some((m) => m.id === thread.id);
+    renderMessages(known ? recent : [thread], false);
+  } else if (chat._offset !== threadOffset) {
+    messages = [];
+    set("#chat", empty("正在加载…"));
+  }
+  chat.setAttribute("aria-busy", "true");
+  chatRequest = requestRecords(
+    { kind: "sms", card: k, peer, offset: threadOffset },
+    (data) => {
+      chat.removeAttribute("aria-busy");
+      renderMessages(data.items, data.more);
+    },
+    () => {
+      chat.removeAttribute("aria-busy");
+      if (!messages.length) set("#chat", empty("加载失败，请刷新重试"));
+    },
+  );
+}
+function renderMessages(rows, more) {
+  messages = rows.slice().reverse();
   const chat = $("#chat"),
     previous = chat._html;
+  chat._offset = threadOffset;
   set(
     "#chat",
-    pager(threadOffset, data2.more, "chat") +
+    pager(threadOffset, more, "chat") +
       messages
         .map(
           (m) =>
@@ -399,7 +491,7 @@ async function loadRecords() {
   if (previous !== chat._html) chat.scrollTop = chat.scrollHeight;
 }
 function tasks() {
-  return `<section>${head("循环发送", btn("task", "新建任务", "plus", "", "primary"))}${latest.tasks.map((t) => `<article><div class="row wrap">${tag(t.card)}<div class="grow"><strong>${esc(t.name || t.number)}</strong> · ${esc(t.number)}<small>每 ${t.days} 天 · ${t.enabled ? "下次 " + time(t.due, true) : "暂停中"}${t.last ? " · 上次 " + time(t.last, true) + " " + esc(t.result || "") : ""}</small></div><div class="row wrap mini">${btn("toggleTask", t.enabled ? "暂停" : "启动", t.enabled ? "pause" : "play", t.id)}${btn("run", "立即发送", "send", t.id)}${tool("task", "编辑", "pencil", t.id)}${tool("drop", "删除", "trash-2", t.id)}</div></div><p>${esc(t.body)}</p></article>`).join("") || empty("还没有定时短信")}</section>`;
+  return `<section>${head("循环发送", btn("task", "新建任务", "plus", "", "primary"))}${latest.tasks.map((t) => `<article><div class="row wrap">${lineTag(t)}<div class="grow"><strong>${esc(t.name || contact(t))}</strong>${t.name ? " · " + esc(contact(t)) : ""}<small>每 ${t.days} 天 · ${t.enabled ? "下次 " + time(t.due, true) : "暂停中"}${t.last ? " · 上次 " + time(t.last, true) + " " + esc(t.result || "") : ""}</small></div><div class="row wrap mini">${btn("toggleTask", t.enabled ? "暂停" : "启动", t.enabled ? "pause" : "play", t.id)}${btn("run", "立即发送", "send", t.id)}${tool("task", "编辑", "pencil", t.id)}${tool("drop", "删除", "trash-2", t.id)}</div></div><p>${esc(t.body)}</p></article>`).join("") || empty("还没有定时短信")}</section>`;
 }
 function rules() {
   return (
@@ -410,22 +502,25 @@ function rules() {
           key,
           i,
         ) => `<section>${head(icon(i ? "mail" : "phone") + " " + (i ? "短信关键词" : "来电号码"), `<small>${latest[key].length} 条</small>`)}
-<p>${i ? "短信正文包含任一关键词时不推送，仍可在收件箱查看。" : "命中后不推送，Linphone 和 afone 不响铃。网页仍可接听，保留通话记录。"}</p>
+<p>${i ? "短信正文包含任一关键词时不推送，仍可在收件箱查看。" : "命中后不推送，也不转接到手机。网页仍可接听，保留通话记录。"}</p>
 <form id="${key}"><textarea name="list" rows="3" required placeholder="${i ? "每行一个关键词" : "每行一个号码，前缀加 *，如 400*"}"></textarea><div class="row split"><small>所有线路生效</small><button class="primary">${icon("plus")}添加</button></div></form><div class="chips">${latest[key].map((x) => btn(i ? "unword" : "unblock", x, "x", x, "chip", "移除 " + x)).join("")}</div></section>`,
       )
       .join("") +
     "</div>"
   );
 }
-const matrix = (title, rows) =>
-  `<section class="matrix">${head(title)}<div class="grid"><span>线路</span>${latest.cards.map((c) => tag(c.name)).join("")}${rows.map(([label, fn]) => `<strong>${label}</strong>${latest.cards.map((c) => fn(c, c.name)).join("")}`).join("")}</div></section>`;
+const matrix = (title, rows, help = "") =>
+  `<section class="matrix">${head(title)}<div class="grid"><span>线路</span>${latest.cards.map((c) => tag(c.name)).join("")}${rows.map(([label, fn]) => `<strong>${label}</strong>${latest.cards.map((c) => fn(c, c.name)).join("")}`).join("")}</div>${help ? `<div class="link-help">${help}</div>` : ""}</section>`;
 const toggle = (key, label) => [
   label,
   (c, k) =>
     (["calls", "record", "auto"].includes(key) && k === "HK") ||
-    (["alert", "modem_alert"].includes(key) && k !== "CN")
+    (["phone_alert", "modem_alert", "linphone"].includes(key) && k !== "CN")
       ? "<span>—</span>"
-      : `<input type="checkbox" class="switch" aria-label="${k} ${label}" data-key="${key}" data-card="${k}" ${c.settings[key] ? "checked" : ""} ${["record", "auto"].includes(key) && !c.settings.calls ? "disabled" : ""}>`,
+      : `<input type="checkbox" class="switch" aria-label="${k} ${label}" data-key="${key}" data-card="${k}" ${c.settings[key] ? "checked" : ""} ${(["record", "auto"].includes(key) && !c.settings.calls) ||
+          (key === "linphone" && (!c.settings.calls || !(latest.demo || latest.voice))) ||
+          (["phone_alert", "modem_alert"].includes(key) && !(c.settings.calls && c.settings.notify))
+            ? "disabled" : ""}>`,
 ];
 function connection(c) {
   return c.management.active === "4g" ? "4G 管理" :
@@ -470,7 +565,15 @@ function managementPanel() {
 }
 
 function settings() {
-  return `<div class="stack">${managementPanel()}${matrix("通话", [...(latest.cards.some(c=>c.name!=="HK" && !c.management.sip_configured) ? [["本地通话", (c,k)=> c.management.sip_configured ? "<span>随 SIP</span>" : toggle("calls","本地通话")[1](c,k)]] : []), toggle("record", "通话录音"), toggle("auto", "自动接听"), ["接听等待", (c, k) => (k === "HK" ? "<span>—</span>" : btn("advanced", c.settings.rings + " 声", "", k))]])}${matrix(
+  const local = latest.cards.some(c => c.name !== "HK" && !c.management.sip_configured);
+  const callPanel = matrix("通话", [
+    ...(local ? [["本地通话", (c,k) => c.management.sip_configured ? "<span>随 SIP</span>" : toggle("calls","本地通话")[1](c,k)]] : []),
+    toggle("linphone", "Linphone"),
+    toggle("record", "通话录音"),
+    toggle("auto", "自动接听"),
+    ["接听等待", (c, k) => (k === "HK" ? "<span>—</span>" : btn("advanced", c.settings.rings + " 声", "", k))],
+  ], "Linphone 同时控制 CN 来电转接和专用分机外呼。关闭时保留配置，手机 SIP 直连和网页通话不受影响。");
+  return `<div class="stack">${managementPanel()}${callPanel}${matrix(
     "线路偏好",
     [
       ["显示号码", (c, k) => btn("advanced", "修改", "", k)],
@@ -487,8 +590,78 @@ function settings() {
     ],
   )}<a href="#notify">通知渠道与离线提醒 ${icon("arrow-right")}</a></div>`;
 }
+function yakLines(selected, setup = false) {
+  return `<div class="yak-lines">${
+    latest.cards.map(({name: k, settings}) => {
+      const checked = selected.includes(k);
+      const hint = !settings.notify ? "总开关已关" :
+        settings.private || settings.formats?.sms?.mode === "private" ? "隐藏正文" : "";
+      return `<label class="yak-line ${k}">
+          ${tag(k)}
+          <input type="checkbox" ${setup ? `name="yak-${k}"` : `class="switch" data-yak="${k}"`}
+            aria-label="${setup ? `接收 ${k} 短信` : `${k} YakPhone 短信`}" ${checked ? "checked" : ""}>
+          ${hint ? `<small>${hint}</small>` : ""}
+        </label>`;
+    }).join("")
+  }</div>`;
+}
+function yakPanel() {
+  const y = latest.yakphone;
+  if (!y) return "";
+  const msg = y.error || (latest.demo ? "演示模式不绑定真实设备" : y.bound ?
+    y.last || "已绑定 iPhone · 加密推送" :
+    "一次绑定，三张卡可独立开关。");
+  return `<section class="matrix yak-panel">
+    <div class="row">
+      <span class="yak-phone">${icon("smartphone")}</span>
+      <div class="grow"><h2>YakPhone 短信</h2><small>${esc(msg)}</small></div>
+      ${latest.demo ? "" : y.bound ? btn("yakManage", "管理绑定", "settings-2") : btn("yakBind", "绑定 iPhone", "link", "", "primary")}
+    </div>
+    ${y.bound ? yakLines(y.cards) : ""}
+  </section>`;
+}
+function bindYakPhone(manual = false) {
+  const y = latest.yakphone;
+  const selected = y.bound ? y.cards : latest.cards.filter(c => c.settings.notify).map(c => c.name);
+  const attr = 'required autocomplete="off" spellcheck="false" autocapitalize="off"';
+  const input = manual
+    ? field("消息令牌 · alert_token", "alertToken", "", "password", attr + ' maxlength="512"') +
+      field("设备密钥 · push_secret", "pushSecret", "", "password", attr + ' maxlength="128"')
+    : field("粘贴导出的配置", "export", "", "password", attr + ' maxlength="12000" placeholder="粘贴完整 JSON"');
+  modal(y.bound ? "更换 YakPhone 绑定" : "绑定 YakPhone",
+    `<div class="yak-guide">在 YakPhone 打开「设置 → 消息推送 → 自建推送」，启用后导出配置。请使用同一台 iPhone 的消息令牌和设备密钥。</div>
+     ${input}
+     <div class="row split yak-method">
+       ${manual ? "" : '<label class="yak-file">' + icon("download") + '从文件导入<input id="yakFile" type="file" accept=".json,.txt,application/json,text/plain"></label>'}
+       ${btn("yakMethod", manual ? "粘贴完整配置" : "分项填写", "", manual ? "paste" : "manual", "flat")}
+     </div>
+     <div>接收线路${yakLines(selected, true)}</div>
+     <small>${icon("shield-check")} 仅推送未屏蔽的新短信。配置加密保存，绑定时不发送测试通知。</small>`,
+    (d) => {
+      const cards = latest.cards.map(c => c.name).filter(k => d["yak-"+k]);
+      const credentials = manual ?
+        { alert_token: d.alertToken.trim(), push_secret: d.pushSecret.trim() } : d.export.trim();
+      return api("yakphone", { cards, export: credentials }, "PUT");
+    }, "保存绑定");
+}
+function manageYakPhone() {
+  const first = latest.cards.find(c=>latest.yakphone.cards.includes(c.name) && c.settings.notify);
+  modal("管理 YakPhone 绑定",
+    `<small>${icon("shield-check")} 已加密保存。更换设备会同时替换三张卡的接收手机。</small>
+      ${first ? btn("yakTest","发送测试通知","send",first.name) : ""}
+      ${btn("yakBind","重新导入配置","refresh-cw")}
+      ${btn("yakRemove","解除绑定","unplug","","danger")}`);
+}
+
 function notify() {
-  return `<div class="stack">${matrix("通知偏好", [toggle("notify", "允许推送"), toggle("private", "隐藏正文"), toggle("alert", "afone 离线提醒"), toggle("modem_alert", "模组 SIP 离线提醒"), ["消息格式", (c, k) => btn("format", "编辑", "", k)]])}${matrix(
+  const preferences = matrix("通知偏好", [
+    toggle("notify", "允许推送"),
+    toggle("private", "隐藏正文"),
+    toggle("phone_alert", "手机 SIP 离线提醒"),
+    toggle("modem_alert", "模组 SIP 离线提醒"),
+    ["消息格式", (c, k) => btn("format", "编辑", "", k)],
+  ], "手机提醒只监测 SIP 直连分机，应用在后台暂停响应也可能触发。模组提醒单独监测 CN 语音线路。两项均在连续 2 分钟不可达后通知。");
+  return `<div class="stack">${yakPanel()}${preferences}${matrix(
     "推送渠道",
     Object.entries(names).map(([key, label]) => [
       label,
@@ -552,13 +725,46 @@ const field = (title, name, value = "", type = "text", attrs = "") =>
   `<label>${title}<input name="${name}" type="${type}" value="${esc(value)}" ${attrs}></label>`;
 const area = (title, key, text = "") =>
   `<label>${title}<textarea name="${key}" rows="4" maxlength="500" required>${esc(text)}</textarea></label>`;
-const numberField = (v) =>
+function lineChoice(fixedCard = "") {
+  const labels = latest.cn_lines;
+  if (!labels) return "";
+  const choice = (prefix, title) =>
+    `<button type="button" data-prefix="${esc(prefix)}">${esc(title)}</button>`;
+  return `<div class="line-choice" data-fixed="${esc(fixedCard)}" role="group" aria-label="主副号" hidden>
+    ${choice("", labels.main.replace(/^CN/, "主号"))}
+    ${choice(labels.prefix, labels.sub === "CN · 副号" ? "和多号" : labels.sub.replace(/^CN/, "副号"))}
+  </div>`;
+}
+function updateLineChoice(form) {
+  const group = form?.querySelector(".line-choice");
+  if (!group) return;
+  const {card, number} = form.elements;
+  group.hidden = (card?.value || group.dataset.fixed) !== "CN";
+  const prefix = latest.cn_lines.prefix;
+  const active = number.value.startsWith(prefix) ? prefix : "";
+  for (const b of group.querySelectorAll("[data-prefix]"))
+    b.setAttribute("aria-pressed", String(b.dataset.prefix === active));
+}
+function switchLine(button) {
+  const form = button.form, number = form.elements.number;
+  const prefix = latest.cn_lines.prefix;
+  if (button.dataset.prefix && !number.value.startsWith(prefix)) {
+    if (number.value.startsWith("+")) return toast("请先输入不带国家区号的国内号码");
+    number.value = prefix + number.value;
+  } else if (!button.dataset.prefix && number.value.startsWith(prefix)) {
+    number.value = number.value.slice(prefix.length);
+  }
+  updateLineChoice(form);
+  number.focus();
+}
+const numberField = (v, fixedCard) =>
+  lineChoice(fixedCard) +
   field(
     "对方号码",
     "number",
     v,
     "tel",
-    'required maxlength="19" pattern="[+]?[0-9]{3,18}"',
+    'required pattern="[+]?[0-9]{3,18}"',
   );
 const selectCard = (k, voice = false) =>
   `<label>使用线路<select name="card">${latest.cards
@@ -571,6 +777,7 @@ function modal(title, fields, callback, label = "保存") {
     fields +
     '<p id="error" hidden></p>' +
     (callback ? `<button class="primary">${label}</button>` : "");
+  updateLineChoice($("#popup"));
   submitModal = callback;
   if (!dialog.open) dialog.showModal();
 }
@@ -599,7 +806,7 @@ function format(k) {
   let list = { sms: "短信", call: "来电", flymode: "飞行模式" };
   modal(
     k + " · 消息格式",
-    "<small>可用变量 {{name}}、{{from}}、{{content}}、{{timestamp}}。隐藏正文时停用自定义模板。</small>" +
+    "<small>可用变量 {{line}}、{{name}}、{{from}}、{{content}}、{{timestamp}}。隐藏正文时停用自定义模板。</small>" +
       Object.entries(list)
         .map(([key, label]) => {
           let f = card(k).settings.formats?.[key] || {};
@@ -681,7 +888,7 @@ function task(t) {
     t ? "编辑任务" : "新建定时短信",
     (t ? tag(t.card) : selectCard("CN")) +
       field("任务名", "name", t?.name) +
-      numberField(t?.number) +
+      numberField(t?.number, t?.card) +
       area("短信内容", "body", t?.body) +
       field(
         "发送间隔（天）",
@@ -710,7 +917,6 @@ function details(k) {
 }
 const rulesSave = (key, values) =>
   api(key === "words" ? "filter" : "blocked", values, "PUT");
-let jump;
 async function click(a, v) {
   const k = v,
     t = latest.tasks.find((x) => x.id === v),
@@ -749,10 +955,11 @@ async function click(a, v) {
     case "thread":
       thread = r;
       threadOffset = 0;
-      return render();
+      return showThread();
     case "back":
       thread = null;
-      return render();
+      threadOffset = 0;
+      return showThread();
     case "copy":
       await navigator.clipboard.writeText(messages.find((x) => x.id == v).body);
       return toast("已复制");
@@ -760,12 +967,13 @@ async function click(a, v) {
     case "prev":
       offset += a === "next" ? 80 : -80;
       thread = null;
+      items = [];
       scrollTo(0, 0);
       return render();
     case "chatnext":
     case "chatprev":
       threadOffset += a === "chatnext" ? 80 : -80;
-      return render();
+      return showThread();
     case "digit":
     case "erase":
     case "eraseAll": {
@@ -775,13 +983,14 @@ async function click(a, v) {
           ? ""
           : a === "erase"
             ? input.value.slice(0, -1)
-            : (input.value + v).slice(0, 19);
+            : input.value + v;
+      updateLineChoice(input.form);
       return;
     }
     case "redial":
       return compose(r.card, "dial", r.peer);
     case "block":
-      if (!confirm("屏蔽 " + r.peer + " 的来电？仅保留网页接听和记录。"))
+      if (!confirm("屏蔽 " + contact(r) + (r.secondary ? " 打给副号的来电？" : " 的来电？") + "仅保留网页接听和记录。"))
         return;
       await rulesSave("blocked", [...latest.blocked, r.peer]);
       break;
@@ -810,7 +1019,7 @@ async function click(a, v) {
             " " +
             (all
               ? "全部短信（包括未显示的短信）"
-              : "与 " + thread.peer + " 的全部短信") +
+              : (thread.line || thread.card) + " 与 " + contact(thread) + " 的全部短信") +
             "？",
         )
       )
@@ -828,6 +1037,23 @@ async function click(a, v) {
     }
     case "format":
       return format(k);
+    case "yakBind":
+      return bindYakPhone();
+    case "yakMethod":
+      return bindYakPhone(v === "manual");
+    case "yakManage":
+      return manageYakPhone();
+    case "yakTest":
+      if (!confirm("向绑定的 iPhone 发送一条 " + k + " 测试通知？不包含真实短信。")) return;
+      await api("yakphone/test/" + k, {});
+      dialog.close();
+      await refresh(true);
+      return toast("Apple 已接受，请在 YakPhone 查看");
+    case "yakRemove":
+      if (!confirm("解除手机绑定并停用所有线路的 YakPhone 推送？Bark 不受影响。")) return;
+      await api("yakphone", undefined, "DELETE");
+      dialog.close();
+      break;
     case "channel":
       return channel(v);
     case "enable":
@@ -888,7 +1114,7 @@ async function click(a, v) {
       if (
         !confirm(
           a === "run"
-            ? "立即使用 " + t.card + " 向 " + t.number + " 发送此短信？"
+            ? "立即使用 " + (t.line || t.card) + " 向 " + contact(t) + " 发送此短信？"
             : "确定删除任务？",
         )
       )
@@ -930,6 +1156,7 @@ async function submit(f) {
   if (f.id === "popup") {
     if (!submitModal) return;
     await submitModal(d);
+    f.reset();
     dialog.close();
   }
   if (f.id === "dialform") {
@@ -965,13 +1192,47 @@ async function run(fn) {
   }
 }
 document.addEventListener("click", (e) => {
+  const line = e.target.closest("button[data-prefix]");
+  if (line) return switchLine(line);
   const b = e.target.closest("[data-act]");
   if (!e.target.closest("aside,#menu") || e.target.closest("nav a"))
     document.body.classList.remove("open");
   if (b) run(() => click(b.dataset.act, b.dataset.value));
 });
+document.addEventListener("input", (e) => {
+  if (e.target.name === "number") updateLineChoice(e.target.form);
+});
 document.addEventListener("change", (e) => {
   const el = e.target;
+  if (el.name === "card") updateLineChoice(el.form);
+  if (el.id === "yakFile") {
+    const file = el.files[0];
+    if (!file) return;
+    const input = $('#popup input[name="export"]');
+    if (file.size > 12000) return toast("文件过大，请选择自建推送配置");
+    file.text().then(text => {
+      if (input.isConnected) input.value = text.trim();
+    }).catch(() => toast("文件读取失败，请粘贴配置"));
+    return;
+  }
+  if (el.dataset.yak) {
+    const k = el.dataset.yak, checked = el.checked;
+    if (busy) { el.checked = !checked; return; }
+    run(async () => {
+      const cards = latest.cards.map(c=>c.name).filter(
+        name => name === k ? checked : latest.yakphone.cards.includes(name)
+      );
+      try {
+        await api("yakphone", { cards }, "PUT");
+      } catch (error) {
+        el.checked = !checked;
+        throw error;
+      }
+      await refresh(true);
+      toast(k + (checked ? " 已选择 YakPhone" : " 已停用 YakPhone"));
+    });
+    return;
+  }
   if (el.dataset.sipPath) {
     const k = el.dataset.sipPath, mode = el.value;
     el.value = card(k).management.sip_mode;
@@ -1009,23 +1270,17 @@ document.addEventListener("change", (e) => {
     });
   }
 });
+dialog.addEventListener("close", () => {
+  if (dialog.open) return;
+  $("#popup").replaceChildren();
+  submitModal = undefined;
+});
 document.addEventListener("submit", (e) => {
   e.preventDefault();
   run(() => submit(e.target));
 });
 $("#menu").innerHTML = icon("menu");
 $("#refresh").innerHTML = icon("refresh-cw");
-addEventListener("hashchange", () => {
-  navigate();
-  if (jump) {
-    if (route === "sms") thread = jump;
-    else if (route === "calls") {
-      filter.q = jump.peer;
-      $("#search").value = filter.q;
-    }
-    jump = null;
-    render();
-  }
-});
+addEventListener("hashchange", navigate);
 refresh();
 setInterval(() => refresh(), 2500);

@@ -69,7 +69,7 @@ def migrate_preferences(hub, card, snapshot, recordings):
         props = {
             k: json.loads(v)
             for k, v in db.execute(
-                "SELECT id,value FROM properties WHERE id in ('notification_channels','auto_flymode_config','call_config','sip_phone_alert','sms_filter_keywords')"
+                "SELECT id,value FROM properties WHERE id in ('notification_channels','auto_flymode_config','call_config','sms_filter_keywords')"
             )
         }
         call = props.get("call_config", {})
@@ -86,7 +86,6 @@ def migrate_preferences(hub, card, snapshot, recordings):
             private=False,
             formats=bark.get("config", {}).get("formats", {}),
             idle=fly.get("idleTimeoutHours", 0) if fly.get("enabled") else 0,
-            alert=card == "CN" and props.get("sip_phone_alert", False),
         )
         hub.save(card, cfg)
         if card == "CN":

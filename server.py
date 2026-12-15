@@ -1,6 +1,7 @@
 import asyncio
 import channels
 import cellular
+import lines
 import os
 import re
 import secrets
@@ -33,6 +34,7 @@ def sync_pbx():
     for flag, on in (
         ("filter-active", bool(hub.read("blocked", []))),
         ("calls-disabled", not cfg["calls"]),
+        ("linphone-enabled", cfg["calls"] and cfg["linphone"]),
         ("enabled", cfg["record"]),
     ):
         path = hub.bridge / flag
@@ -247,6 +249,7 @@ async def state(before: int = 0):
         )
     ]
     for row in rows:
+        row.update(lines.describe(row["card"], row["peer"]))
         row["audio"] = (
             row["kind"] in ("呼入", "呼出")
             and get_card(row["card"]).playback(row["ref"]).is_file()
@@ -254,7 +257,7 @@ async def state(before: int = 0):
     return dict(
         voice=bool(hub.voice),
         tasks=[
-            dict(r)
+            dict(r, **lines.describe(r["card"], r["number"]))
             for r in hub.db.execute(
                 "SELECT t.*,h.state AS result FROM tasks t LEFT JOIN history h ON h.ref=t.last_ref AND h.card=t.card ORDER BY due"
             )
@@ -270,11 +273,15 @@ async def state(before: int = 0):
         ],
         blocked=hub.read("blocked", []),
         cards=cards,
+        cn_lines=dict(
+            prefix=lines.PREFIX, main=lines.label("CN", False), sub=lines.label("CN", True)
+        ),
         history=rows,
         demo=demo,
         phone=hub.phone,
         pbx_modem=hub.pbx_modem,
         delivery=hub.delivery,
+        yakphone=hub.yakphone.status(),
         words=hub.read("words", []),
     )
 
@@ -359,7 +366,8 @@ class Settings(BaseModel):
     record: bool
     notify: bool
     private: bool
-    alert: bool
+    phone_alert: bool = False
+    linphone: bool = False
     modem_alert: bool = False
     idle: int = Field(0, ge=0, le=720)
 
@@ -367,17 +375,24 @@ class Settings(BaseModel):
 @app.put("/api/settings/{name}")
 async def settings(name: str, cfg: Settings):
     c = get_card(name)
+    # Older tabs may save unrelated options without these fields.
+    for key in ("linphone", "phone_alert", "modem_alert"):
+        if key not in cfg.model_fields_set:
+            setattr(cfg, key, c.settings[key])
     if (
         name == "HK"
         and (cfg.calls or cfg.record or cfg.auto)
         or name != "CN"
-        and (cfg.alert or cfg.modem_alert)
+        and (cfg.phone_alert or cfg.modem_alert or cfg.linphone)
     ):
         raise HTTPException(400, "该卡不支持此选项")
     if cfg.idle and (c.remote or c.mode != "usb"):
         raise HTTPException(409, "4G 管理需要保持联网，不能自动飞行")
+    if cfg.linphone and not c.settings["linphone"] and not (hub.voice or hub.demo):
+        raise HTTPException(409, "未连接电话服务器，无法启用 Linphone")
     if c.call and any(
-        getattr(cfg, k) != c.settings[k] for k in ("auto", "calls", "rings", "record")
+        getattr(cfg, k) != c.settings[k]
+        for k in ("auto", "calls", "rings", "record", "linphone")
     ):
         raise HTTPException(409, "请先结束通话")
     if (
@@ -392,6 +407,7 @@ async def settings(name: str, cfg: Settings):
         c.remote.sync()
     if name == "CN":
         sync_pbx()
+        hub.check_phone(time.monotonic())
     return {"ok": True}
 
 
@@ -424,8 +440,8 @@ class Operation(BaseModel):
 @app.post("/api/do/{name}")
 async def operate(name: str, op: Operation):
     c = get_card(name)
-    if op.action in ("dial", "sms", "incoming", "ring") and not re.fullmatch(
-        r"\+?[0-9]{3,18}", op.number
+    if op.action in ("dial", "sms", "incoming", "ring") and not lines.valid_destination(
+        name, op.number
     ):
         raise HTTPException(400, "请输入有效号码")
     if op.action in ("sms", "incoming") and not op.text.strip():
@@ -464,6 +480,8 @@ class Task(BaseModel):
 @app.post("/api/tasks/{name}")
 async def add_task(name: str, task: Task):
     c = get_card(name)
+    if not lines.valid_destination(name, task.number):
+        raise HTTPException(400, "请输入有效号码，和多号前缀只需加一次")
     if c.settings["idle"] or c.asleep:
         raise HTTPException(409, "请先恢复网络并关闭自动飞行")
     if not task.body.strip():
@@ -562,8 +580,9 @@ async def records(
             (*args, max(0, offset)),
         )
     ]
-    if kind == "calls":
-        for r in rows:
+    for r in rows:
+        r.update(lines.describe(r["card"], r["peer"]))
+        if kind == "calls":
             r["audio"] = get_card(r["card"]).playback(r["ref"]).is_file()
     return dict(items=rows[:80], more=len(rows) > 80)
 
@@ -607,6 +626,8 @@ def task_for(card, key):
 @app.put("/api/tasks/{name}/{key}")
 async def edit_task(name: str, key: str, task: Task):
     old = task_for(name, key)
+    if not lines.valid_destination(name, task.number):
+        raise HTTPException(400, "请输入有效号码，和多号前缀只需加一次")
     if not task.body.strip():
         raise HTTPException(400, "短信不能为空")
     if task.enabled and (get_card(name).settings["idle"] or get_card(name).asleep):
@@ -636,6 +657,43 @@ async def run_task(name: str, key: str):
         hub.fire(row)
     except (OSError, RuntimeError):
         raise HTTPException(409, "发送失败，请检查设备")
+    return {"ok": True}
+
+
+@app.put("/api/yakphone")
+async def bind_yakphone(request: Request):
+    # Avoid including rejected credentials in FastAPI validation responses.
+    raw = await request.body()
+    if len(raw) > 16384:
+        raise HTTPException(413, "导出内容过长")
+    try:
+        data = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "请检查导出格式") from None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "请检查线路和导出格式")
+    try:
+        hub.yakphone.configure(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True}
+
+
+@app.delete("/api/yakphone")
+async def unbind_yakphone():
+    hub.yakphone.clear()
+    return {"ok": True}
+
+
+@app.post("/api/yakphone/test/{card}")
+async def test_yakphone(card: str):
+    get_card(card)
+    receiver = hub.yakphone
+    message = receiver.prepare(card, "SIM Hub", "这是一条 YakPhone 测试通知")
+    if not message:
+        raise HTTPException(400, "请先绑定手机并启用所选线路的通知")
+    if not await receiver.deliver(card, message):
+        raise HTTPException(502, receiver.last or "测试未送出")
     return {"ok": True}
 
 
